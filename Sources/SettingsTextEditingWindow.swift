@@ -1,8 +1,10 @@
 import AppKit
 
 /// Menu-bar apps do not have the standard Edit menu to route field-editor shortcuts.
-final class SettingsTextEditingWindow: NSWindow {
+final class SettingsTextEditingWindow: NSPanel {
     private weak var undoField: NSTextField?
+
+    override var canBecomeMain: Bool { styleMask.contains(.titled) }
 
     override func fieldEditor(_ createFlag: Bool, for object: Any?) -> NSText? {
         let editor = super.fieldEditor(createFlag, for: object)

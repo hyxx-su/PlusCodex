@@ -254,6 +254,8 @@ private final class LanguagePickerButton: NSButton {
         super.hitTest(point) == nil ? nil : self
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     fileprivate var preferredWidth: CGFloat {
         return max(minimumWidth,
                    ceil(measuredTitleWidth + groupGap + chevronWidth + leadingInset + trailingInset))
@@ -324,7 +326,7 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
     var onVisibilityChanged: ((Bool) -> Void)?
     private lazy var searchPopover: SettingsSearchPanel = {
         let panel = SettingsSearchPanel(contentRect: .zero,
-                            styleMask: [.borderless],
+                            styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered,
                             defer: false)
         panel.isOpaque = false
@@ -335,7 +337,7 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
         panel.level = .floating
         panel.hidesOnDeactivate = true
         panel.becomesKeyOnlyIfNeeded = false
-        panel.collectionBehavior = [.transient, .ignoresCycle]
+        panel.collectionBehavior = [.fullScreenAuxiliary, .transient, .ignoresCycle]
         return panel
     }()
     private var searchPopoverEventMonitor: Any?
@@ -444,7 +446,7 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
         self.login = login
         self.language = language
         let window = SettingsTextEditingWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 600),
-                              styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+                              styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView, .nonactivatingPanel],
                               backing: .buffered, defer: false)
         window.title = L10n.text("설정")
         window.titlebarAppearsTransparent = true
@@ -454,6 +456,9 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = true
+        window.hidesOnDeactivate = false
+        window.becomesKeyOnlyIfNeeded = false
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .canJoinAllApplications]
         window.center()
         super.init(window: window)
         window.delegate = self
@@ -1430,12 +1435,23 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
         guard let url = URL(string: "https://github.com/hyxx-su") else { return }
         NSWorkspace.shared.open(url)
     }
-    func present() {
+    func present(inFullscreenSpace: Bool = NSApp.currentSystemPresentationOptions.contains(.fullScreen)) {
         resetNavigationSearch()
-        // The app must become a regular app before AppKit activates this window.
+        guard let window else { return }
         onVisibilityChanged?(true)
-        synchronize(); refreshNotifications(); NSApp.activate(ignoringOtherApps: true)
-        showWindow(nil); window?.makeKeyAndOrderFront(nil)
+        synchronize()
+        refreshNotifications()
+        window.level = inFullscreenSpace ? .floating : .normal
+        if inFullscreenSpace {
+            // Take input within the existing Space, even when the fullscreen
+            // application keeps its foreground activation.
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.orderFrontRegardless()
+            window.makeKey()
+        } else {
+            showWindow(nil)
+            NSApp.activate()
+        }
         scrollNotificationsToTop()
     }
     func windowDidBecomeKey(_ notification: Notification) { synchronize(); refreshNotifications() }
@@ -1732,10 +1748,11 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
         }
     }
     private func showSearchPopover(from sender: NSButton) {
+        guard let parent = sender.window else { return }
         searchPopoverAnchor = sender
         positionSearchPopover()
-        NSApp.activate(ignoringOtherApps: true)
-        searchPopover.orderFrontRegardless()
+        // Follow the settings window into its Space without activating the app.
+        parent.addChildWindow(searchPopover, ordered: .above)
         searchPopover.makeKey()
         installSearchPopoverEventMonitor()
         if let search = pickerSearchField { searchPopover.makeFirstResponder(search) }
@@ -1778,6 +1795,7 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
             searchPopoverEventMonitor = nil
         }
         searchPopover.orderOut(nil)
+        searchPopover.parent?.removeChildWindow(searchPopover)
     }
     private func updatePickerSelection() {
         for (index, option) in pickerOptions.enumerated() {

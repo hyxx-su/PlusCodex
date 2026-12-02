@@ -18,6 +18,7 @@ enum CodexHistoryActivity {
     static func read(home: URL, desktopLaunchedAt: Date, principal: CodexActivityPrincipal,
                      retainingIDs: Set<String> = [], observedTurns: [String: ThreadTurnState] = [:],
                      legacyNotBefore: Date? = nil,
+                     rollout: CodexRolloutActivity = CodexRolloutActivity(),
                      now: Date = Date()) throws -> Snapshot {
         let state = try open(home.appendingPathComponent("state_5.sqlite"))
         defer { sqlite3_close(state) }
@@ -45,6 +46,23 @@ enum CodexHistoryActivity {
         while try step(candidates) {
             if let id = string(candidates, 0), UUID(uuidString: id) != nil { ids.insert(id) }
         }
+        // A local desktop can continue a chat created under a previous login.
+        // Recent candidates still need independent evidence of a new user turn.
+        if let resumed = try? prepare(state, """
+            SELECT id FROM threads WHERE archived = 0 AND source = 'vscode'
+              AND history_mode = 'paginated' AND originator = 'Codex Desktop'
+              AND creator_user_id IS NOT NULL AND creator_account_id IS NOT NULL
+              AND (creator_user_id != ? OR creator_account_id != ?)
+              AND updated_at >= ? ORDER BY updated_at DESC LIMIT 8
+            """) {
+            defer { sqlite3_finalize(resumed) }
+            bindValue(principal.userID, to: resumed, index: 1)
+            bindValue(principal.accountID, to: resumed, index: 2)
+            sqlite3_bind_double(resumed, 3, now.timeIntervalSince1970 - 120)
+            while (try? step(resumed)) == true {
+                if let id = string(resumed, 0), UUID(uuidString: id) != nil { ids.insert(id) }
+            }
+        }
         let thread = try prepare(state, """
             SELECT COALESCE(NULLIF(t.name, ''), t.title), t.archived, t.source,
                    t.history_mode, t.updated_at, r.first_unread_turn, r.last_published_turn,
@@ -61,45 +79,128 @@ enum CodexHistoryActivity {
             SELECT status, started_at, completed_at FROM thread_turns WHERE thread_id = ? AND turn_id = ?
             """)
         defer { sqlite3_finalize(priorTurn) }
+        // Older history schemas can keep using the SQL-only path.
+        let rolloutPath = try? prepare(state, "SELECT rollout_path FROM threads WHERE id = ?")
+        let desktop = try? prepare(state, "SELECT 1 FROM threads WHERE id = ? AND originator = 'Codex Desktop'")
+        let projection = try? prepare(history, """
+            SELECT next_rollout_byte_offset FROM thread_history_projection_state WHERE thread_id = ?
+            """)
+        defer {
+            if let rolloutPath { sqlite3_finalize(rolloutPath) }
+            if let desktop { sqlite3_finalize(desktop) }
+            if let projection { sqlite3_finalize(projection) }
+        }
+        var rolloutBudget = 8 * 1024 * 1024
         var result = Snapshot(activities: [], readIDs: [], archivedIDs: [])
         for id in ids {
             bind(id, to: thread)
             guard try step(thread) else { continue }
             let ownerUser = string(thread, 7), ownerAccount = string(thread, 8)
             let legacy = ownerUser == nil && ownerAccount == nil
-            guard legacy || (ownerUser == principal.userID && ownerAccount == principal.accountID) else { continue }
+            let knownHistory = legacy || (ownerUser == principal.userID && ownerAccount == principal.accountID)
             if sqlite3_column_int(thread, 1) != 0 {
-                result.archivedIDs.insert(id)
+                if knownHistory || observedTurns[id] != nil { result.archivedIDs.insert(id) }
                 continue
             }
             guard string(thread, 2) == "vscode", string(thread, 3) == "paginated" else { continue }
             bind(id, to: turn)
-            guard try step(turn), let turnID = string(turn, 0),
-                  let status = string(turn, 1),
-                  ["inProgress", "completed", "failed", "interrupted"].contains(status),
-                  sqlite3_column_type(turn, 2) != SQLITE_NULL else { continue }
-            let started = sqlite3_column_double(turn, 2)
-            let completed = sqlite3_column_type(turn, 3) == SQLITE_NULL ? nil : sqlite3_column_double(turn, 3)
-            guard started > 0, started <= now.timeIntervalSince1970 + 5 else { continue }
+            var latest: CodexRolloutActivity.Turn?
+            if try step(turn), let id = string(turn, 0), let status = string(turn, 1),
+               ["inProgress", "completed", "failed", "interrupted"].contains(status),
+               sqlite3_column_type(turn, 2) != SQLITE_NULL {
+                latest = CodexRolloutActivity.Turn(id: id, status: status, started: sqlite3_column_double(turn, 2),
+                    completed: sqlite3_column_type(turn, 3) == SQLITE_NULL ? nil : sqlite3_column_double(turn, 3))
+            }
+
+            let updated = sqlite3_column_double(thread, 4)
+            let observed = observedTurns[id]
+            let recent = now.timeIntervalSince1970 - updated <= 120
+            let needsRetainedRecovery = observed.map { turn in
+                // Keep a recovered terminal turn until SQL can provide its
+                // outcome or supersedes it. Old-account turns still need the
+                // independent desktop evidence on every retained read.
+                guard knownHistory, turn.status != "inProgress", let latest else { return true }
+                if latest.id == turn.id { return latest.status == "inProgress" }
+                return latest.started * 1000 < turn.startedAtMs
+            } ?? false
+            var recovery: CodexRolloutActivity.Snapshot?
+            if recent || needsRetainedRecovery, let rolloutPath {
+                bind(id, to: rolloutPath)
+                if (try? step(rolloutPath)) == true, let path = string(rolloutPath, 0) {
+                    if knownHistory, let projection {
+                        bind(id, to: projection)
+                        if (try? step(projection)) == true {
+                            recovery = rollout.read(path: path, home: home,
+                                projectedOffset: sqlite3_column_int64(projection, 0), budget: &rolloutBudget)
+                        }
+                    } else if !knownHistory, ownerUser != nil, ownerAccount != nil, let desktop {
+                        bind(id, to: desktop)
+                        if (try? step(desktop)) == true {
+                            recovery = rollout.read(path: path, home: home, projectedOffset: 0,
+                                desktopThreadID: id, budget: &rolloutBudget)
+                        }
+                    }
+                }
+            }
+
+            let futureLimit = now.timeIntervalSince1970 + 5
+            var stateUpdatedAt = updated
+            if !knownHistory {
+                let cutoff = max(desktopLaunchedAt, legacyNotBefore ?? desktopLaunchedAt).timeIntervalSince1970
+                guard let recovery, let resumed = recovery.turns.last,
+                      resumed.startedByComposer, resumed.started >= cutoff,
+                      resumed.started <= futureLimit, (resumed.completed ?? 0) <= futureLimit else { continue }
+                if let projected = latest, projected.id == resumed.id, projected.status != "inProgress" {
+                    // A terminal DB result can refine the status of this exact verified turn.
+                } else {
+                    // Never show an earlier recovered turn over a newer, unverified DB turn.
+                    if let projected = latest, projected.id != resumed.id, projected.started > resumed.started { continue }
+                    latest = resumed
+                }
+                stateUpdatedAt = max(updated, min(recovery.updatedAt, futureLimit))
+            } else if let recovery, let recovered = recovery.turns.last,
+               recovered.started <= futureLimit, (recovered.completed ?? 0) <= futureLimit {
+                // Keep a matching SQL terminal result (including precise failure
+                // state). A stale SQL running result can be superseded by its end.
+                if let projected = latest {
+                    if recovered.started > projected.started && recovered.id != projected.id
+                        || recovered.id == projected.id && projected.status == "inProgress" {
+                        latest = recovered
+                        stateUpdatedAt = max(updated, min(recovery.updatedAt, futureLimit))
+                    }
+                } else {
+                    latest = recovered
+                    stateUpdatedAt = max(updated, min(recovery.updatedAt, futureLimit))
+                }
+            }
+            guard let latest, latest.started > 0, latest.started <= futureLimit else { continue }
+            let (turnID, status, started, completed) = (latest.id, latest.status, latest.started, latest.completed)
             let active = status == "inProgress"
             // Older desktop chats have no creator columns populated. Restrict
             // those shared local records to this desktop/account observation
             // session; never infer ownership from email, title, or plan.
             if legacy && started < (legacyNotBefore ?? desktopLaunchedAt).timeIntervalSince1970 - 5 { continue }
-            if let observed = observedTurns[id], observed.id != turnID, observed.status == "inProgress" {
+            if let observed, observed.id != turnID, observed.status == "inProgress" {
                 bind(id, to: priorTurn)
                 bindValue(observed.id, to: priorTurn, index: 2)
+                var terminal: (status: String, end: Double)?
                 if try step(priorTurn), let priorStatus = string(priorTurn, 0),
                    ["completed", "failed", "interrupted"].contains(priorStatus) {
-                    let wasRead = string(thread, 6) == observed.id && string(thread, 5) == nil
-                    if wasRead { result.previousReadIDs.insert(id) }
                     let ended = sqlite3_column_type(priorTurn, 2) == SQLITE_NULL
                         ? now.timeIntervalSince1970 : sqlite3_column_double(priorTurn, 2)
+                    terminal = (priorStatus, ended)
+                } else if let prior = recovery?.turns.first(where: { $0.id == observed.id }),
+                          let end = prior.completed, end <= futureLimit {
+                    terminal = (prior.status, end)
+                }
+                if let terminal {
+                    let wasRead = string(thread, 6) == observed.id && string(thread, 5) == nil
+                    if wasRead { result.previousReadIDs.insert(id) }
                     result.previousTurns.append(ThreadActivity(id: id,
                         title: string(thread, 0) ?? L10n.text("Codex 채팅"), runtime: "idle",
-                        latestTurn: ThreadTurnState(key: observed.id, id: observed.id, status: priorStatus,
+                        latestTurn: ThreadTurnState(key: observed.id, id: observed.id, status: terminal.status,
                             startedAtMs: observed.startedAtMs),
-                        unread: priorStatus == "completed" && !wasRead, updatedAt: ended))
+                        unread: terminal.status == "completed" && !wasRead, updatedAt: terminal.end))
                 }
             }
             // An abandoned inProgress row is not proof of a live task after a
@@ -107,15 +208,14 @@ enum CodexHistoryActivity {
             if active && started < desktopLaunchedAt.timeIntervalSince1970 - 5 { continue }
             let read = !active && string(thread, 6) == turnID && string(thread, 5) == nil
             if read { result.readIDs.insert(id) }
-            let updated = sqlite3_column_double(thread, 4)
             var row = ThreadActivity(id: id, title: string(thread, 0) ?? L10n.text("Codex 채팅"),
                 runtime: active ? "active" : "idle",
                 latestTurn: ThreadTurnState(key: turnID, id: turnID, status: status, startedAtMs: started * 1000),
                 unread: !active && status == "completed" && string(thread, 6) == turnID && string(thread, 5) != nil,
-                updatedAt: max(started, completed ?? updated))
+                updatedAt: max(started, completed ?? stateUpdatedAt))
             // History cannot prove liveness during a long gap. Keep the row as
             // unconfirmed instead of spinning forever or sending a false finish.
-            row.stateConfirmed = !active || now.timeIntervalSince1970 - updated <= 120
+            row.stateConfirmed = !active || now.timeIntervalSince1970 - stateUpdatedAt <= 120
             result.activities.append(row)
         }
         return result

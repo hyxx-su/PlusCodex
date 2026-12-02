@@ -470,11 +470,13 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         // Show banners even when PlusCodex itself is frontmost; Codex being
-        // frontmost never suppresses a notification from this app either.
-        DispatchQueue.main.async { [weak self] in
+        // frontmost never suppresses a notification from this app either. Give
+        // AppKit its decision while a menu or modal window is tracking input.
+        RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) { [weak self] in
             completionHandler(self?.readCleanup.wasRead(notification.request) == true
                 ? [] : Self.foregroundPresentationOptions)
         }
+        CFRunLoopWakeUp(CFRunLoopGetMain())
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,

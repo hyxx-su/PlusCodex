@@ -143,8 +143,19 @@ import UserNotifications
         _ = attention.update([waiting], connected: true, now: 4.1)
         waiting.activeFlags = ["waitingOnApproval"]
         precondition(attention.update([waiting], connected: true, now: 5).isEmpty)
-        precondition(attention.update([waiting], connected: true, now: 5.6).count == 1,
+        precondition(attention.pollTimeout(now: 5) == 500 && attention.pollTimeout(now: 5.25) == 250,
+                     "The socket waits for this approval deadline instead of a full idle poll")
+        precondition(attention.pollTimeout(now: 5.5) == 0)
+        precondition(attention.update([waiting], connected: true, now: 5.5).count == 1,
                      "An approval flag without a request list still notifies")
+        _ = attention.update([], connected: true, now: 6)
+        let other = ThreadActivity(id: UUID().uuidString, title: waiting.title, runtime: "waitingOnApproval",
+                                   unread: false, updatedAt: 0)
+        precondition(attention.update([other], connected: true, now: 7).isEmpty)
+        precondition(attention.pollTimeout(now: 7.25) == 250)
+        precondition(attention.update([], connected: true, now: 7.25).isEmpty)
+        precondition(attention.pollTimeout(now: 7.5) == 1000,
+                     "Absent snapshots cannot leave expired deadlines spinning the socket loop")
         checkPendingInputCompletion()
 
         precondition(AppNotifications.foregroundPresentationOptions.contains(.banner))
