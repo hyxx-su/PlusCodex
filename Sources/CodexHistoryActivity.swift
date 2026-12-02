@@ -103,11 +103,28 @@ enum CodexHistoryActivity {
                 continue
             }
             guard string(thread, 2) == "vscode", string(thread, 3) == "paginated" else { continue }
+            bind(id, to: turn)
+            var latest: CodexRolloutActivity.Turn?
+            if try step(turn), let id = string(turn, 0), let status = string(turn, 1),
+               ["inProgress", "completed", "failed", "interrupted"].contains(status),
+               sqlite3_column_type(turn, 2) != SQLITE_NULL {
+                latest = CodexRolloutActivity.Turn(id: id, status: status, started: sqlite3_column_double(turn, 2),
+                    completed: sqlite3_column_type(turn, 3) == SQLITE_NULL ? nil : sqlite3_column_double(turn, 3))
+            }
+
             let updated = sqlite3_column_double(thread, 4)
             let observed = observedTurns[id]
             let recent = now.timeIntervalSince1970 - updated <= 120
+            let needsRetainedRecovery = observed.map { turn in
+                // Keep a recovered terminal turn until SQL can provide its
+                // outcome or supersedes it. Old-account turns still need the
+                // independent desktop evidence on every retained read.
+                guard knownHistory, turn.status != "inProgress", let latest else { return true }
+                if latest.id == turn.id { return latest.status == "inProgress" }
+                return latest.started * 1000 < turn.startedAtMs
+            } ?? false
             var recovery: CodexRolloutActivity.Snapshot?
-            if recent || observed?.status == "inProgress", let rolloutPath {
+            if recent || needsRetainedRecovery, let rolloutPath {
                 bind(id, to: rolloutPath)
                 if (try? step(rolloutPath)) == true, let path = string(rolloutPath, 0) {
                     if knownHistory, let projection {
@@ -126,14 +143,6 @@ enum CodexHistoryActivity {
                 }
             }
 
-            bind(id, to: turn)
-            var latest: CodexRolloutActivity.Turn?
-            if try step(turn), let id = string(turn, 0), let status = string(turn, 1),
-               ["inProgress", "completed", "failed", "interrupted"].contains(status),
-               sqlite3_column_type(turn, 2) != SQLITE_NULL {
-                latest = CodexRolloutActivity.Turn(id: id, status: status, started: sqlite3_column_double(turn, 2),
-                    completed: sqlite3_column_type(turn, 3) == SQLITE_NULL ? nil : sqlite3_column_double(turn, 3))
-            }
             let futureLimit = now.timeIntervalSince1970 + 5
             var stateUpdatedAt = updated
             if !knownHistory {

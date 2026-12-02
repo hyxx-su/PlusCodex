@@ -305,9 +305,11 @@ struct CodexHistoryActivityChecks {
             try Data((header(headerID ?? id) + text).utf8).write(to: log, options: .atomic)
         }
         let reader = CodexRolloutActivity()
-        func read(switchAt: Date? = nil) throws -> CodexHistoryActivity.Snapshot {
+        func read(switchAt: Date? = nil, observed: ThreadTurnState? = nil,
+                  at timestamp: Date? = nil) throws -> CodexHistoryActivity.Snapshot {
             try CodexHistoryActivity.read(home: home, desktopLaunchedAt: now.addingTimeInterval(-60), principal: principal,
-                legacyNotBefore: switchAt, rollout: reader, now: now)
+                retainingIDs: observed == nil ? [] : [id], observedTurns: observed.map { [id: $0] } ?? [:],
+                legacyNotBefore: switchAt, rollout: reader, now: timestamp ?? now)
         }
         try write(started, headerID: child)
         var snapshot = try read()
@@ -324,9 +326,22 @@ struct CodexHistoryActivityChecks {
         try write(started + completed + notRoot)
         snapshot = try read()
         precondition(snapshot.activities.isEmpty, "A new child turn cannot reopen a verified local chat")
+        try write(started)
+        let running = try read().activities.first?.latestTurn
+        precondition(running?.status == "inProgress")
         try write(started + completed)
+        let afterRecency = now.addingTimeInterval(180)
+        snapshot = try read(observed: running, at: afterRecency)
+        let finished = snapshot.activities.first?.latestTurn
+        precondition(finished?.id == turn && finished?.status == "completed")
+        snapshot = try read(observed: finished, at: afterRecency)
+        precondition(snapshot.activities.first?.latestTurn == finished,
+                     "A verified old-account completion must remain visible across stale polls")
+        let undiscovered = try read(at: afterRecency)
+        precondition(undiscovered.activities.isEmpty,
+                     "Retaining a verified turn must not rediscover an unobserved stale old-account chat")
         try execute(state, "UPDATE thread_read_receipts SET last_published_turn='\(turn)', first_unread_turn=NULL;")
-        snapshot = try read()
+        snapshot = try read(observed: finished, at: afterRecency)
         precondition(snapshot.activities.first?.latestTurn?.status == "completed" && snapshot.readIDs == [id],
                      "A verified resumed turn completes and honors its matching read receipt")
     }
@@ -362,9 +377,10 @@ struct CodexHistoryActivityChecks {
             try file.write(contentsOf: Data(text.utf8))
         }
         let reader = CodexRolloutActivity()
-        func read(observed: ThreadTurnState? = nil) throws -> CodexHistoryActivity.Snapshot {
+        func read(observed: ThreadTurnState? = nil, at timestamp: Date? = nil) throws -> CodexHistoryActivity.Snapshot {
             try CodexHistoryActivity.read(home: home, desktopLaunchedAt: now.addingTimeInterval(-60), principal: principal,
-                observedTurns: observed.map { [id: $0] } ?? [:], rollout: reader, now: now)
+                retainingIDs: observed == nil ? [] : [id], observedTurns: observed.map { [id: $0] } ?? [:],
+                rollout: reader, now: timestamp ?? now)
         }
         // Place a lifecycle marker near the end of a file larger than the read
         // cap, as with Codex compacting a long-running conversation.
@@ -410,6 +426,26 @@ struct CodexHistoryActivityChecks {
         rows = try read()
         precondition(rows.activities.first?.latestTurn?.status == "failed",
                      "A known terminal database result wins over a matching rollout start")
+
+        try append(event("task_started", next, started: seconds - 2))
+        try execute(history, """
+            INSERT INTO thread_turns VALUES ('\(id)', '\(next)', 'inProgress', \(seconds - 2), NULL, 101);
+            """)
+        let running = try read().activities.first?.latestTurn
+        precondition(running?.id == next && running?.status == "inProgress")
+        try append(event("task_complete", next, started: seconds - 2, ended: seconds - 1))
+        let afterRecency = now.addingTimeInterval(180)
+        let finished = try read(observed: running, at: afterRecency).activities.first?.latestTurn
+        precondition(finished?.id == next && finished?.status == "completed")
+        rows = try read(observed: finished, at: afterRecency)
+        precondition(rows.activities.first?.latestTurn == finished,
+                     "Stale projected running state must not replace an observed rollout completion")
+        try execute(history, """
+            UPDATE thread_turns SET status='failed', completed_at=\(seconds - 1) WHERE turn_id='\(next)';
+            """)
+        rows = try read(observed: finished, at: afterRecency)
+        precondition(rows.activities.first?.latestTurn?.status == "failed",
+                     "SQL takes over once it records a terminal outcome for this turn")
     }
 
     private static func execute(_ url: URL, _ sql: String) throws {

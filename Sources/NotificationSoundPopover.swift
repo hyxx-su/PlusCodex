@@ -118,7 +118,8 @@ final class NotificationSoundPopover: NSObject, NSTextFieldDelegate {
     var onAdd: (() -> Void)?
     var onDelete: ((String) -> Void)?
 
-    private let panel = SoundPopoverPanel(contentRect: .zero, styleMask: [.borderless],
+    private let panel = SoundPopoverPanel(contentRect: .zero,
+                                          styleMask: [.borderless, .nonactivatingPanel],
                                           backing: .buffered, defer: false)
     private let contentWidth: CGFloat = 260
     private let rowHeight: CGFloat = 30
@@ -142,7 +143,7 @@ final class NotificationSoundPopover: NSObject, NSTextFieldDelegate {
         panel.level = .floating
         panel.hidesOnDeactivate = true
         panel.becomesKeyOnlyIfNeeded = false
-        panel.collectionBehavior = [.transient, .ignoresCycle]
+        panel.collectionBehavior = [.fullScreenAuxiliary, .transient, .ignoresCycle]
     }
 
     deinit {
@@ -163,8 +164,7 @@ final class NotificationSoundPopover: NSObject, NSTextFieldDelegate {
         panel.setFrame(NSRect(x: screenRect.maxX - size.width,
                               y: screenRect.minY - size.height - 4,
                               width: size.width, height: size.height), display: true)
-        NSApp.activate(ignoringOtherApps: true)
-        panel.orderFrontRegardless()
+        window.addChildWindow(panel, ordered: .above)
         panel.makeKey()
         installOutsideClickMonitor()
         if let searchField { panel.makeFirstResponder(searchField) }
@@ -176,6 +176,7 @@ final class NotificationSoundPopover: NSObject, NSTextFieldDelegate {
             self.eventMonitor = nil
         }
         panel.orderOut(nil)
+        panel.parent?.removeChildWindow(panel)
     }
 
     private func buildContent(selectedID: String?) {

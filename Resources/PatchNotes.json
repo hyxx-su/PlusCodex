@@ -3,25 +3,25 @@
     "version": "v1.2.5",
     "publishedAt": "2026-12-02T00:00:00Z",
     "url": "https://github.com/hyxx-su/PlusCodex/releases/tag/v1.2.5",
-    "body": "# PlusCodex v1.2.5\n\n- 로컬 작업 기록 갱신이 멈췄을 때 Codex 작업 상태 복구\n- 현재 데스크톱 세션에서 재개한 이전 계정 채팅의 작업 표시\n- 로컬 DB 변경을 감지해 완료·읽음 상태를 더 빠르게 확인\n- 기존 Codex 연결의 승인 요청 변경 처리 개선\n- 전체 화면에서 설정 창 입력 처리 수정\n\n복구 경로는 로컬 데스크톱 작업이 대상입니다. 승인·입력 대기의 실시간 세부 상태는 기존 연결에서 확인할 수 있습니다.\n\n## English\n\n- Recover Codex task state when local history stops updating\n- Show tasks in older-account chats resumed by the current desktop session\n- Refresh completion and read state sooner on local database changes\n- Improve incremental approval updates on the legacy Codex connection\n- Fix Settings window input in full-screen mode\n\nRecovery covers locally recorded desktop tasks. Detailed approval and input-wait states require the legacy connection.\n\nPlusCodex v1.0.0~v1.9.9는 베타 버전입니다. / Versions v1.0.0 through v1.9.9 are beta releases.",
+    "body": "# PlusCodex v1.2.5\n\n- 로컬 작업 기록이 멈춘 경우 Codex 작업 상태 복구 및 완료 상태 유지\n- 현재 데스크톱 세션에서 재개한 이전 계정 채팅의 작업 표시\n- 로컬 DB 변경을 감지해 완료·읽음 상태를 더 빠르게 확인\n- 기존 Codex 연결의 승인 요청 변경 처리 개선\n- 전체 화면에서 설정 창과 선택 목록의 입력 처리 수정\n\n복구 경로는 로컬 데스크톱 작업이 대상입니다. 승인·입력 대기의 실시간 세부 상태는 기존 연결에서 확인할 수 있습니다.\n\n## English\n\n- Recover Codex task state and preserve completion when local history stops updating\n- Show tasks in older-account chats resumed by the current desktop session\n- Refresh completion and read state sooner on local database changes\n- Improve incremental approval updates on the legacy Codex connection\n- Fix Settings window and picker input in full-screen mode\n\nRecovery covers locally recorded desktop tasks. Detailed approval and input-wait states require the legacy connection.\n\nPlusCodex v1.0.0~v1.9.9는 베타 버전입니다. / Versions v1.0.0 through v1.9.9 are beta releases.",
     "summary": {
       "ko": "• Codex 작업 감지 및 완료·읽음 확인 개선\n• 전체 화면에서 설정 창 입력 수정",
       "en": "• Faster Codex task updates\n• Fix full-screen Settings"
     },
     "highlights": {
       "ko": [
-        "로컬 작업 기록 갱신이 멈췄을 때 Codex 작업 상태 복구",
+        "로컬 작업 기록이 멈춘 경우 Codex 작업 상태 복구 및 완료 상태 유지",
         "현재 데스크톱 세션에서 재개한 이전 계정 채팅의 작업 표시",
         "로컬 DB 변경을 감지해 완료·읽음 상태를 더 빠르게 확인",
         "기존 Codex 연결의 승인 요청 변경 처리 개선",
-        "전체 화면에서 설정 창 입력 처리 수정"
+        "전체 화면에서 설정 창과 선택 목록의 입력 처리 수정"
       ],
       "en": [
-        "Recover Codex task state when local history stops updating",
+        "Recover Codex task state and preserve completion when local history stops updating",
         "Show tasks in older-account chats resumed by the current desktop session",
         "Refresh completion and read state sooner on local database changes",
         "Improve incremental approval updates on the legacy Codex connection",
-        "Fix Settings window input in full-screen mode"
+        "Fix Settings window and picker input in full-screen mode"
       ]
     }
   },

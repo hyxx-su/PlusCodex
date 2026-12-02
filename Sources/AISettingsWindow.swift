@@ -254,6 +254,8 @@ private final class LanguagePickerButton: NSButton {
         super.hitTest(point) == nil ? nil : self
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     fileprivate var preferredWidth: CGFloat {
         return max(minimumWidth,
                    ceil(measuredTitleWidth + groupGap + chevronWidth + leadingInset + trailingInset))
@@ -324,7 +326,7 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
     var onVisibilityChanged: ((Bool) -> Void)?
     private lazy var searchPopover: SettingsSearchPanel = {
         let panel = SettingsSearchPanel(contentRect: .zero,
-                            styleMask: [.borderless],
+                            styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered,
                             defer: false)
         panel.isOpaque = false
@@ -335,7 +337,7 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
         panel.level = .floating
         panel.hidesOnDeactivate = true
         panel.becomesKeyOnlyIfNeeded = false
-        panel.collectionBehavior = [.transient, .ignoresCycle]
+        panel.collectionBehavior = [.fullScreenAuxiliary, .transient, .ignoresCycle]
         return panel
     }()
     private var searchPopoverEventMonitor: Any?
@@ -1746,10 +1748,11 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
         }
     }
     private func showSearchPopover(from sender: NSButton) {
+        guard let parent = sender.window else { return }
         searchPopoverAnchor = sender
         positionSearchPopover()
-        NSApp.activate(ignoringOtherApps: true)
-        searchPopover.orderFrontRegardless()
+        // Follow the settings window into its Space without activating the app.
+        parent.addChildWindow(searchPopover, ordered: .above)
         searchPopover.makeKey()
         installSearchPopoverEventMonitor()
         if let search = pickerSearchField { searchPopover.makeFirstResponder(search) }
@@ -1792,6 +1795,7 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
             searchPopoverEventMonitor = nil
         }
         searchPopover.orderOut(nil)
+        searchPopover.parent?.removeChildWindow(searchPopover)
     }
     private func updatePickerSelection() {
         for (index, option) in pickerOptions.enumerated() {
