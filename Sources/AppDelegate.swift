@@ -453,9 +453,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func quitApp() { NSApp.terminate(nil) }
 
     @objc private func openSettings() {
-        checkCodexLoginChange()
-        extraProviders.forEach { $0.synchronize() }
-        settingsWindow.present()
+        // A status menu can still own input while its item action is being
+        // dispatched. Present on the normal run loop after tracking ends.
+        RunLoop.main.perform(inModes: [.default]) { [weak self] in
+            guard let self else { return }
+            self.checkCodexLoginChange()
+            self.extraProviders.forEach { $0.synchronize() }
+            self.settingsWindow.present()
+        }
     }
 
     @objc private func languageDidChange() {

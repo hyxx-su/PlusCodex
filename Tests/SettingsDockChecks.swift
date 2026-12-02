@@ -24,6 +24,10 @@ import AppKit
         }
         precondition(!window.isVisible && app.activationPolicy() == .accessory,
                      "Creating settings for background updates must not show the Dock icon")
+        precondition(window.collectionBehavior.contains(.moveToActiveSpace)
+                     && window.collectionBehavior.contains(.fullScreenAuxiliary)
+                     && window.collectionBehavior.contains(.canJoinAllApplications),
+                     "Settings must be eligible to open in the current fullscreen Space")
         delegate.testHookRenderForMenu()
         let menu = delegate.testHookMenu!
 
@@ -50,10 +54,32 @@ import AppKit
             precondition(completed, "AppKit must complete \(name.rawValue) before the next user action")
         }
 
-        settings.present()
+        // Exercise the menu action in AppKit's tracking run-loop mode. Window
+        // activation has to wait until the normal event loop can receive clicks.
+        let item = delegate.testHookContextMenu.items.first { $0.keyEquivalent == "," }!
+        var handledMenuAction = false
+        RunLoop.main.perform(inModes: [.eventTracking]) {
+            handledMenuAction = app.sendAction(item.action!, to: item.target, from: item)
+        }
+        let trackingDeadline = Date().addingTimeInterval(1)
+        while !handledMenuAction && Date() < trackingDeadline {
+            _ = RunLoop.main.run(mode: .eventTracking, before: trackingDeadline)
+        }
+        precondition(handledMenuAction && !window.isVisible && app.activationPolicy() == .accessory,
+                     "Settings must leave input with the menu while it tracks")
+        let openingDeadline = Date().addingTimeInterval(1)
+        while !window.isVisible && Date() < openingDeadline {
+            _ = RunLoop.main.run(mode: .default, before: openingDeadline)
+        }
         assertOpen()
-        settings.present()
+        settings.present(inFullscreenSpace: true)
         assertOpen()
+        precondition(window.level == .floating && window.canBecomeKey
+                     && window.styleMask.contains(.nonactivatingPanel),
+                     "Fullscreen settings must be able to take input without foreground activation")
+        settings.present(inFullscreenSpace: false)
+        assertOpen()
+        precondition(window.level == .normal, "Regular settings must return to the standard window level")
         completeWindowTransition(NSWindow.didMiniaturizeNotification) { window.miniaturize(nil) }
         precondition(app.activationPolicy() == .regular,
                      "Minimizing settings must not remove the Dock entry needed to restore it")
@@ -88,6 +114,6 @@ import AppKit
             assertClosed()
         }
         precondition(closeTransitions == 9)
-        print("PASS: hide-before-Dock ordering, repeated opening, minimize/close, custom/native/programmatic close, retained menu")
+        print("PASS: fullscreen eligibility, menu-tracking deferral, Dock visibility, reopen, minimize/close and retained menu")
     }
 }

@@ -238,11 +238,26 @@ struct AttentionTracker {
         var notifiedIDs: Set<String> = []
     }
     private var previous: [String: State] = [:]
-    var hasPendingFallback: Bool { previous.values.contains { $0.fallbackDeadline != nil } }
+    private var nextFallbackDeadline: TimeInterval?
+    var hasPendingFallback: Bool { nextFallbackDeadline != nil }
+
+    func pollTimeout(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Int32 {
+        guard let deadline = nextFallbackDeadline else { return 1000 }
+        return Int32(ceil(max(0, min(1, deadline - now)) * 1000))
+    }
 
     mutating func update(_ rows: [ThreadActivity], connected: Bool,
-                         now: TimeInterval = Date.timeIntervalSinceReferenceDate) -> [ThreadAttentionEvent] {
+                         now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [ThreadAttentionEvent] {
         guard connected else { return [] }
+        if hasPendingFallback {
+            let confirmedIDs = Set(rows.map(\.id))
+            for id in previous.keys where !confirmedIDs.contains(id) && previous[id]?.fallbackDeadline != nil {
+                // Retain dedupe state, even when recovery briefly removes a row.
+                previous[id]?.fallbackDeadline = nil
+                previous[id]?.waitingForApproval = false
+            }
+        }
+        nextFallbackDeadline = nil
         var events: [ThreadAttentionEvent] = []
         for activity in rows {
             var state = previous[activity.id] ?? State()
@@ -276,6 +291,9 @@ struct AttentionTracker {
                 state.waitingForApproval = false
                 state.fallbackDeadline = nil
                 state.unidentifiedFallback = false
+            }
+            if let deadline = state.fallbackDeadline {
+                nextFallbackDeadline = min(nextFallbackDeadline ?? deadline, deadline)
             }
             previous[activity.id] = state
         }
@@ -404,10 +422,13 @@ final class ThreadActivityMonitor {
     private var activities: [String: ThreadActivity] = [:]
     private var owners: [String: String] = [:]
     private var revisions: [String: Int] = [:]
+    private var requestSlots: [String: [IPCRequestSlot]] = [:]
     private var lastPublished: [ThreadActivity] = []
     private var lastConnected = false
     private var hasPublished = false
     private var usingHistoryFallback = false
+    private lazy var historyChanges = CodexHistoryChangeWatcher(home: Self.codexHome)
+    private var historyRollout = CodexRolloutActivity()
     private var completionTracker = CompletionTracker()
     private let accountLock = NSLock()
     private var requestedAccount: String?
@@ -461,6 +482,7 @@ final class ThreadActivityMonitor {
         activeIdentityGeneration = identityGeneration
         hasPublished = false
         guard identityChanged else { return }
+        historyRollout = CodexRolloutActivity()
         completionTracker = account.map { CompletionTracker(defaults: .standard, account: $0) } ?? CompletionTracker()
         attentionTracker = AttentionTracker()
         activities.removeAll()
@@ -471,6 +493,7 @@ final class ThreadActivityMonitor {
         awaitingSince.removeAll()
         owners.removeAll()
         revisions.removeAll()
+        requestSlots.removeAll()
         followed.removeAll()
         pendingReadActivities.removeAll()
         snapshotRequests.removeAll()
@@ -488,23 +511,63 @@ final class ThreadActivityMonitor {
 
     init(onUpdate: @escaping ([ThreadActivity], Bool) -> Void) { self.onUpdate = onUpdate }
 
-    /// Retain only request identities and kinds; request bodies stay in Codex.
+    // Keep slots for unrecognized and completed requests as well so an IPC
+    // index remains meaningful. Never retain arguments or question bodies.
+    private struct IPCRequestSlot {
+        let request: PendingThreadRequest?
+        var completed: Bool
+        var pending: PendingThreadRequest? { completed ? nil : request }
+    }
+    private static let maximumRequestSlots = 256
+
+    private static func requestSlot(_ object: [String: Any]) -> IPCRequestSlot {
+        let request = projectedRequest(object)
+        return IPCRequestSlot(request: request, completed: object["completed"] as? Bool == true)
+    }
+
     static func pendingRequests(in requests: [[String: Any]]) -> Set<PendingThreadRequest> {
-        Set(requests.compactMap { request in
-            guard let method = request["method"] as? String,
-                  request["completed"] as? Bool != true,
-                  let id = request["id"] else { return nil }
-            let kind: ThreadAttentionKind
-            switch method {
-            case "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
-                 "item/permissions/requestApproval": kind = .approval
-            case "mcpServer/elicitation/request": kind = .mcp
-            case "tool/requestUserInput", "item/tool/requestUserInput":
-                kind = isAppApproval(request) ? .appApproval : .answer
-            default: return nil
+        Set(requests.lazy.map(requestSlot).compactMap(\.pending))
+    }
+
+    private static func projectedRequest(_ request: [String: Any]) -> PendingThreadRequest? {
+        guard let method = request["method"] as? String, let id = request["id"] else { return nil }
+        let kind: ThreadAttentionKind
+        switch method {
+        case "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
+             "item/permissions/requestApproval": kind = .approval
+        case "mcpServer/elicitation/request": kind = .mcp
+        case "tool/requestUserInput", "item/tool/requestUserInput":
+            kind = isAppApproval(request) ? .appApproval : .answer
+        default: return nil
+        }
+        return PendingThreadRequest(identity: "\(method):\(id)", kind: kind)
+    }
+
+    private static func applyRequestPatch(_ patch: [String: Any], path: [Any],
+                                          to slots: inout [IPCRequestSlot]) -> Bool {
+        let operation = (patch["op"] as? String ?? patch["type"] as? String ?? "replace").lowercased()
+        let index = path[1] as? Int ?? (path[1] as? String).flatMap { $0 == "-" && operation == "add" ? slots.count : Int($0) }
+        guard let index, index >= 0 else { return false }
+        if path.count == 2 {
+            if operation == "remove", slots.indices.contains(index) { slots.remove(at: index); return true }
+            guard let value = patch["value"] as? [String: Any],
+                  value["id"] is String || value["id"] is NSNumber, value["method"] is String else { return false }
+            if operation == "add", index <= slots.count, slots.count < maximumRequestSlots {
+                slots.insert(requestSlot(value), at: index)
+                return true
             }
-            return PendingThreadRequest(identity: "\(method):\(id)", kind: kind)
-        })
+            if operation == "replace", slots.indices.contains(index) {
+                slots[index] = requestSlot(value)
+                return true
+            }
+        } else if path.count == 3, path[2] as? String == "completed", slots.indices.contains(index) {
+            if operation == "remove" { slots[index].completed = false; return true }
+            if ["add", "replace"].contains(operation), let completed = patch["value"] as? Bool {
+                slots[index].completed = completed
+                return true
+            }
+        }
+        return false
     }
 
     private static func isAppApproval(_ request: [String: Any]) -> Bool {
@@ -615,7 +678,14 @@ final class ThreadActivityMonitor {
                         refreshAt = Date().addingTimeInterval(5)
                     }
                     var descriptor = pollfd(fd: socketFD, events: Int16(POLLIN), revents: 0)
-                    let result = poll(&descriptor, 1, 1000)
+                    // Busy streams can deliver unrelated frames continuously.
+                    // A generic approval still becomes due at its own deadline.
+                    var timeout = attentionTracker.pollTimeout()
+                    if timeout == 0 {
+                        publish(connected: true)
+                        timeout = attentionTracker.pollTimeout()
+                    }
+                    let result = poll(&descriptor, 1, timeout)
                     if result < 0 { throw ActivityError.connection }
                     if result == 0 {
                         if attentionTracker.hasPendingFallback { publish(connected: true) }
@@ -667,12 +737,10 @@ final class ThreadActivityMonitor {
                 awaitingSnapshots = Set(activities.keys)
                 owners.removeAll()
                 revisions.removeAll()
+                requestSlots.removeAll()
                 pendingReadActivities.removeAll()
                 snapshotRequests.removeAll()
-                if refreshHistoryFallback() {
-                    Thread.sleep(forTimeInterval: 2)
-                    continue
-                }
+                if runHistoryFallback() { continue }
                 usingHistoryFallback = false
                 publish(connected: false)
                 if case ActivityError.protocolMismatch = error {
@@ -685,6 +753,20 @@ final class ThreadActivityMonitor {
                 }
             }
         }
+    }
+
+    private func runHistoryFallback() -> Bool {
+        let safetyPoll: TimeInterval = 2
+        let retryAt = ProcessInfo.processInfo.systemUptime + 3 * safetyPoll
+        repeat {
+            historyChanges?.synchronizeWatches()
+            guard refreshHistoryFallback() else { return false }
+            let interval = min(safetyPoll, retryAt - ProcessInfo.processInfo.systemUptime)
+            if interval <= 0 { return true }
+            if let historyChanges { historyChanges.wait(upTo: interval) }
+            else { Thread.sleep(forTimeInterval: interval) }
+        } while ProcessInfo.processInfo.systemUptime < retryAt
+        return true
     }
 
     /// Use the existing serial monitor and notification pipeline. No extra
@@ -700,7 +782,8 @@ final class ThreadActivityMonitor {
         do {
             let snapshot = try CodexHistoryActivity.read(home: Self.codexHome,
                 desktopLaunchedAt: launched, principal: principal, retainingIDs: Set(activities.keys),
-                observedTurns: activities.compactMapValues(\.latestTurn), legacyNotBefore: legacyHistoryNotBefore)
+                observedTurns: activities.compactMapValues(\.latestTurn), legacyNotBefore: legacyHistoryNotBefore,
+                rollout: historyRollout)
             guard accountIsCurrent(account, generation: generation) else { return false }
             if !usingHistoryFallback {
                 NSLog("PlusCodex activity monitor: using read-only paginated history metadata")
@@ -889,6 +972,7 @@ final class ThreadActivityMonitor {
             awaitingSnapshots.remove(id)
             owners.removeValue(forKey: id)
             revisions.removeValue(forKey: id)
+            requestSlots.removeValue(forKey: id)
         }
         // Read broadcasts can be missed while the desktop changes owners/windows.
         // Refresh outstanding completed rows from the owner's authoritative snapshot.
@@ -944,6 +1028,7 @@ final class ThreadActivityMonitor {
                 awaitingSnapshots.insert(id)
                 owners.removeValue(forKey: id)
                 revisions.removeValue(forKey: id)
+                requestSlots.removeValue(forKey: id)
                 followed.remove(id)
             }
             publish(connected: true)
@@ -964,6 +1049,7 @@ final class ThreadActivityMonitor {
             followed.remove(id)
             owners.removeValue(forKey: id)
             revisions.removeValue(forKey: id)
+            requestSlots.removeValue(forKey: id)
             RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) { self.onArchive?(id) }
             publish(connected: true)
             return
@@ -981,10 +1067,12 @@ final class ThreadActivityMonitor {
         if change["type"] as? String == "snapshot",
            let state = change["conversationState"] as? [String: Any],
            let runtime = state["threadRuntimeStatus"] as? [String: Any], let status = runtime["type"] as? String {
+            let requests = state["requests"] as? [[String: Any]] ?? []
+            requestSlots[id] = requests.count <= Self.maximumRequestSlots ? requests.map(Self.requestSlot) : nil
             let activity = ThreadActivity(id: id, title: state["title"] as? String ?? L10n.text("Codex 채팅"),
                 runtime: status,
                 activeFlags: runtime["activeFlags"] as? [String] ?? [],
-                pendingRequests: Self.pendingRequests(in: state["requests"] as? [[String: Any]] ?? []),
+                pendingRequests: Self.pendingRequests(in: requests),
                 latestTurn: Self.latestTurn(in: state),
                 unread: state["hasUnreadTurn"] as? Bool ?? false,
                 updatedAt: state["updatedAt"] as? Double ?? 0)
@@ -997,8 +1085,10 @@ final class ThreadActivityMonitor {
             owners[id] = owner
             revisions[id] = revision
         } else if change["type"] as? String == "patches", owners[id] == owner {
-            guard let base = change["baseRevision"] as? Int, revisions[id] == base else {
+            guard let base = change["baseRevision"] as? Int, revisions[id] == base,
+                  !awaitingSnapshots.contains(id) else {
                 awaitingSnapshots.insert(id)
+                requestSlots.removeValue(forKey: id)
                 try requestSnapshot(id)
                 publish(connected: true)
                 return
@@ -1009,10 +1099,14 @@ final class ThreadActivityMonitor {
                 guard let path = patch["path"] as? [Any], let key = path.first as? String else { continue }
                 let value = patch["value"]
                 if key == "requests" {
-                    if path.count == 1 {
-                        activities[id]?.pendingRequests = Self.pendingRequests(in: value as? [[String: Any]] ?? [])
+                    if let requests = value as? [[String: Any]], path.count == 1 {
+                        requestSlots[id] = requests.count <= Self.maximumRequestSlots ? requests.map(Self.requestSlot) : nil
+                        activities[id]?.pendingRequests = Self.pendingRequests(in: requests)
+                    } else if !refreshPendingRequests, path.count > 1, var slots = requestSlots[id],
+                              Self.applyRequestPatch(patch, path: path, to: &slots) {
+                        requestSlots[id] = slots
+                        activities[id]?.pendingRequests = Set(slots.compactMap(\.pending))
                     } else {
-                        // Fetch the authoritative list after indexed/nested patches rather than retaining request bodies.
                         refreshPendingRequests = true
                     }
                 }
@@ -1082,9 +1176,9 @@ final class ThreadActivityMonitor {
             }
             revisions[id] = revision
             if refreshPendingRequests {
-                // Indexed request patches do not carry a complete request list.
-                // Await its snapshot before either attention or completion is inferred.
+                // Unknown request changes must recover from an authoritative list.
                 awaitingSnapshots.insert(id)
+                requestSlots.removeValue(forKey: id)
                 try requestSnapshot(id)
                 publish(connected: true)
                 return

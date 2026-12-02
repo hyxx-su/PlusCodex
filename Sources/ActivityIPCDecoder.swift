@@ -9,7 +9,7 @@ enum ActivityIPCDecoder {
     }
 
     private indirect enum Shape {
-        case object([String: Shape]), dictionary(Shape), array(Shape), scalar, presence, patch
+        case object([String: Shape]), dictionary(Shape), array(Shape), scalar, boolean, presence, patch
     }
     private struct Key: CodingKey {
         let stringValue: String
@@ -65,6 +65,10 @@ enum ActivityIPCDecoder {
         switch shape {
         case .presence:
             return NSNull()
+        case .boolean:
+            let value = try decoder.singleValueContainer()
+            if let result = try? value.decode(Bool.self) { return NSNumber(value: result) }
+            return NSNull()
         case .scalar:
             let value = try decoder.singleValueContainer()
             if value.decodeNil() { return NSNull() }
@@ -107,7 +111,19 @@ enum ActivityIPCDecoder {
             case "threadRuntimeStatus":
                 valueShape = path.count == 1 ? runtime
                     : (path.count == 2 && path[1] as? String == "activeFlags" ? .array(.scalar) : .scalar)
-            case "requests": valueShape = path.count == 1 ? .array(request) : nil
+            case "requests":
+                if path.count == 1 {
+                    valueShape = .array(request)
+                } else {
+                    let index = path[1] as? String
+                    guard path[1] is Int || index == "-" || index.flatMap({ Int($0) }) != nil else { return result }
+                    if path.count == 2 {
+                        let operation = (result["op"] as? String ?? result["type"] as? String ?? "replace").lowercased()
+                        valueShape = operation == "add" || operation == "replace" ? request : nil
+                    } else {
+                        valueShape = path.count == 3 && path[2] as? String == "completed" ? .boolean : nil
+                    }
+                }
             case "turnHistory":
                 if path.count == 1 { valueShape = history }
                 else if path.count == 3 { valueShape = .dictionary(turn) }

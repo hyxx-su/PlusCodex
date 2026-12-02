@@ -1,3 +1,40 @@
+# PlusCodex v1.2.5
+
+Codex 작업 상태가 멈춰 보이는 경우를 줄이고, 완료와 읽음 상태의 반영을 앞당겼습니다. 전체 화면에서도 메뉴 막대를 통해 설정을 열 수 있도록 창 동작을 수정했습니다.
+
+PlusCodex의 **v1.0.0~v1.9.9는 베타 버전**입니다. 기존 앱의 업데이트 경로를 유지하기 위해 GitHub Latest로 제공합니다.
+
+## 주요 변경사항
+
+- Codex의 로컬 작업 기록이 갱신되지 않으면 세션 로그에서 작업의 시작과 종료 상태를 복구합니다.
+- 이전 계정에서 만든 채팅도 현재 Codex 데스크톱 세션에서 재개한 것이 확인되면 작업 상태를 표시합니다.
+- 로컬 DB 변경을 감지해 완료와 읽음 상태를 바로 다시 확인합니다. 주기 조회도 보조 수단으로 사용합니다.
+- 기존 Codex 연결에서 승인 요청 목록의 변경을 처리하고, 전체 상태를 다시 요청하는 횟수를 줄입니다.
+- 전체 화면에서 메뉴 막대의 설정을 열었을 때 창이 입력을 받을 수 있도록 수정했습니다.
+
+## 설치 및 업데이트
+
+- 기존 앱은 앱 내 업데이트 확인을 이용하세요.
+- 수동 설치는 [PlusCodex-1.2.5.dmg](https://github.com/hyxx-su/PlusCodex/releases/download/v1.2.5/PlusCodex-1.2.5.dmg)를 이용하세요.
+- Apple Silicon Mac과 macOS 14 이상을 지원합니다.
+
+## 알려진 제한 사항
+
+- 작업 감지 복구는 로컬에 기록되는 Codex 데스크톱 작업을 대상으로 합니다. 승인·입력 대기의 실시간 세부 상태는 기존 연결에서 확인할 수 있습니다.
+- 이 배포본은 Apple Development 서명을 사용합니다. Developer ID 서명과 Apple 공증은 적용되지 않습니다.
+
+## English
+
+- Recover running and finished task state from local session logs when the Codex history database stops updating.
+- Show tasks from older-account chats once the current Codex desktop session is verified to have resumed them.
+- Refresh completion and read state on local database changes, with periodic polling as a fallback.
+- Apply incremental approval-request updates on the legacy Codex connection to reduce full state requests.
+- Let the Settings window receive input when opened from the menu bar in full-screen mode.
+- Recovery covers locally recorded desktop tasks. Detailed approval and input-wait states require the legacy connection.
+- Requires Apple Silicon and macOS 14 or later. Apple Development signed, without Developer ID signing or Apple notarization.
+
+---
+
 # PlusCodex v1.2.4
 
 최근 Codex 업데이트 이후 진행 중인 작업이 표시되지 않거나 작업 완료 알림이 오지 않는 문제를 개선했습니다.

@@ -444,7 +444,7 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
         self.login = login
         self.language = language
         let window = SettingsTextEditingWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 600),
-                              styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+                              styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView, .nonactivatingPanel],
                               backing: .buffered, defer: false)
         window.title = L10n.text("설정")
         window.titlebarAppearsTransparent = true
@@ -454,6 +454,9 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = true
+        window.hidesOnDeactivate = false
+        window.becomesKeyOnlyIfNeeded = false
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .canJoinAllApplications]
         window.center()
         super.init(window: window)
         window.delegate = self
@@ -1430,12 +1433,23 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
         guard let url = URL(string: "https://github.com/hyxx-su") else { return }
         NSWorkspace.shared.open(url)
     }
-    func present() {
+    func present(inFullscreenSpace: Bool = NSApp.currentSystemPresentationOptions.contains(.fullScreen)) {
         resetNavigationSearch()
-        // The app must become a regular app before AppKit activates this window.
+        guard let window else { return }
         onVisibilityChanged?(true)
-        synchronize(); refreshNotifications(); NSApp.activate(ignoringOtherApps: true)
-        showWindow(nil); window?.makeKeyAndOrderFront(nil)
+        synchronize()
+        refreshNotifications()
+        window.level = inFullscreenSpace ? .floating : .normal
+        if inFullscreenSpace {
+            // Take input within the existing Space, even when the fullscreen
+            // application keeps its foreground activation.
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.orderFrontRegardless()
+            window.makeKey()
+        } else {
+            showWindow(nil)
+            NSApp.activate()
+        }
         scrollNotificationsToTop()
     }
     func windowDidBecomeKey(_ notification: Notification) { synchronize(); refreshNotifications() }

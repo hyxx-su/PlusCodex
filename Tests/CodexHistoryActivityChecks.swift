@@ -12,15 +12,30 @@ struct CodexHistoryActivityChecks {
                 fatalError("Account metadata unavailable")
             }
             let start = Date()
+            let rollout = CodexRolloutActivity()
+            let now = CommandLine.arguments.firstIndex(of: "--at").flatMap {
+                CommandLine.arguments.dropFirst($0 + 1).first.flatMap(Double.init)
+            }.map(Date.init(timeIntervalSince1970:)) ?? start
             var snapshot: CodexHistoryActivity.Snapshot?
-            for _ in 0..<20 { snapshot = try CodexHistoryActivity.read(home: home, desktopLaunchedAt: launch, principal: principal) }
+            for _ in 0..<20 {
+                snapshot = try CodexHistoryActivity.read(home: home, desktopLaunchedAt: launch, principal: principal,
+                    rollout: rollout, now: now)
+            }
             let rows = snapshot!.activities
             print("LIVE: samples=20 meanMs=\(Date().timeIntervalSince(start) * 1000 / 20) running=\(rows.filter { $0.isRunning && $0.stateConfirmed }.count) unconfirmed=\(rows.filter { !$0.stateConfirmed }.count) unread=\(rows.filter(\.unread).count) read=\(snapshot!.readIDs.count)")
+            if let index = CommandLine.arguments.firstIndex(of: "--live-history"),
+               CommandLine.arguments.indices.contains(index + 1) {
+                let title = CommandLine.arguments[index + 1]
+                for row in rows where row.title == title {
+                    print("LIVE match: status=\(row.latestTurn?.status ?? "unknown") confirmed=\(row.stateConfirmed)")
+                }
+            }
             return
         }
         let fixture = FileManager.default.temporaryDirectory.appendingPathComponent("pluscodex-history-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: fixture) }
+        try checkFileChangeWakeups(home: fixture)
         let state = fixture.appendingPathComponent("state_5.sqlite")
         let history = fixture.appendingPathComponent("thread_history_1.sqlite")
         let id = "00000000-0000-4000-8000-000000000001"
@@ -225,6 +240,9 @@ struct CodexHistoryActivityChecks {
         while Date() < disconnectedDeadline { _ = RunLoop.main.run(mode: .default, before: disconnectedDeadline) }
         precondition(deliveries == 2, "An empty disconnected generation must clear the previous account's UI")
 
+        try checkTruncatedRollout(home: fixture, state: state, history: history, id: id, principal: principal, now: now)
+        try checkResumedDesktopChat(home: fixture, state: state, history: history, id: id, principal: principal, now: now)
+
         // File replacement must be picked up on the next poll, and an absent or
         // incompatible database must fail closed without creating any files.
         try FileManager.default.removeItem(at: history)
@@ -233,6 +251,165 @@ struct CodexHistoryActivityChecks {
         try execute(history, "CREATE TABLE different_schema (id TEXT);")
         do { _ = try read(); preconditionFailure("Unknown schema must fail") } catch { }
         print("PASS: history lifecycle, read matching, fast turns, dedupe, interruption, failures, stale state, subagents, account isolation, legacy discovery and schema failure")
+    }
+
+    private static func checkFileChangeWakeups(home: URL) throws {
+        let wal = home.appendingPathComponent("thread_history_1.sqlite-wal")
+        defer { try? FileManager.default.removeItem(at: wal) }
+        guard let watcher = CodexHistoryChangeWatcher(home: home) else { fatalError("Cannot watch history") }
+        watcher.synchronizeWatches()
+        precondition(!watcher.wait(upTo: 0.02), "Idle history must wait for the safety poll")
+        try Data([0]).write(to: wal)
+        precondition(watcher.wait(upTo: 1), "Creating the WAL must wake the monitor")
+        watcher.synchronizeWatches()
+        try Data([1]).write(to: wal, options: .atomic)
+        precondition(watcher.wait(upTo: 1), "Replacing the WAL must wake the monitor")
+        watcher.synchronizeWatches()
+        let log = try FileHandle(forWritingTo: wal)
+        defer { try? log.close() }
+        try log.seekToEnd()
+        try log.write(contentsOf: Data([2]))
+        precondition(watcher.wait(upTo: 1), "Appending to a new WAL inode must wake the monitor")
+        precondition(!watcher.wait(upTo: 0.02), "Consumed writes must not cause repeated refreshes")
+    }
+
+    private static func checkResumedDesktopChat(home: URL, state: URL, history: URL, id: String,
+                                                principal: CodexActivityPrincipal, now: Date) throws {
+        let seconds = Int(now.timeIntervalSince1970)
+        let turn = "00000000-0000-4000-8000-000000000012"
+        let child = "00000000-0000-4000-8000-000000000013"
+        let log = home.appendingPathComponent("sessions/rollout.jsonl")
+        try execute(state, """
+            ALTER TABLE threads ADD COLUMN originator TEXT;
+            UPDATE threads SET creator_user_id='old-user', creator_account_id='old-account',
+                originator='Codex Desktop' WHERE id='\(id)';
+            """)
+        try execute(history, """
+            UPDATE thread_turns SET started_at=\(seconds - 6000) WHERE thread_id='\(id)';
+            """)
+        func header(_ thread: String) -> String {
+            """
+            {"type":"session_meta","payload":{"id":"\(thread)","originator":"Codex Desktop","source":"vscode"}}
+            """ + "\n"
+        }
+        let started = """
+            {"type":"event_msg","payload":{"type":"task_started","turn_id":"\(turn)","started_at":\(seconds - 9),"turn_attribution":{"turn_trigger":"composer","root_turn_id":"\(turn)","parent_turn_id":null}}}
+            """ + "\n"
+        let completed = """
+            {"type":"event_msg","payload":{"type":"task_complete","turn_id":"\(turn)","started_at":\(seconds - 9),"completed_at":\(seconds - 5)}}
+            """ + "\n"
+        let notRoot = """
+            {"type":"event_msg","payload":{"type":"task_started","turn_id":"\(child)","started_at":\(seconds - 3),"turn_attribution":{"turn_trigger":"composer","root_turn_id":"\(turn)","parent_turn_id":"\(turn)"}}}
+            """ + "\n"
+        func write(_ text: String, headerID: String? = nil) throws {
+            try Data((header(headerID ?? id) + text).utf8).write(to: log, options: .atomic)
+        }
+        let reader = CodexRolloutActivity()
+        func read(switchAt: Date? = nil) throws -> CodexHistoryActivity.Snapshot {
+            try CodexHistoryActivity.read(home: home, desktopLaunchedAt: now.addingTimeInterval(-60), principal: principal,
+                legacyNotBefore: switchAt, rollout: reader, now: now)
+        }
+        try write(started, headerID: child)
+        var snapshot = try read()
+        precondition(snapshot.activities.isEmpty, "The file must identify the same local desktop chat")
+        try write(started)
+        snapshot = try read()
+        precondition(snapshot.activities.first?.latestTurn?.id == turn && snapshot.activities.first?.isRunning == true,
+                     "A current local user turn is visible even if the chat was created by an older login")
+        snapshot = try read(switchAt: now.addingTimeInterval(-3))
+        precondition(snapshot.activities.isEmpty, "A turn started before the current account window is excluded")
+        try write(completed)
+        snapshot = try read()
+        precondition(snapshot.activities.isEmpty, "A terminal record without a verified start cannot admit an old-account chat")
+        try write(started + completed + notRoot)
+        snapshot = try read()
+        precondition(snapshot.activities.isEmpty, "A new child turn cannot reopen a verified local chat")
+        try write(started + completed)
+        try execute(state, "UPDATE thread_read_receipts SET last_published_turn='\(turn)', first_unread_turn=NULL;")
+        snapshot = try read()
+        precondition(snapshot.activities.first?.latestTurn?.status == "completed" && snapshot.readIDs == [id],
+                     "A verified resumed turn completes and honors its matching read receipt")
+    }
+
+    private static func checkTruncatedRollout(home: URL, state: URL, history: URL, id: String,
+                                              principal: CodexActivityPrincipal, now: Date) throws {
+        let seconds = Int(now.timeIntervalSince1970)
+        let first = "00000000-0000-4000-8000-000000000010"
+        let next = "00000000-0000-4000-8000-000000000011"
+        let sessions = home.appendingPathComponent("sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        let log = sessions.appendingPathComponent("rollout.jsonl")
+        let escapedPath = log.path.replacingOccurrences(of: "'", with: "''")
+        try execute(state, """
+            ALTER TABLE threads ADD COLUMN rollout_path TEXT;
+            UPDATE threads SET rollout_path='\(escapedPath)' WHERE id='\(id)';
+            """)
+        try execute(history, """
+            CREATE TABLE thread_history_projection_state (thread_id TEXT PRIMARY KEY, next_rollout_byte_offset INTEGER);
+            INSERT INTO thread_history_projection_state VALUES ('\(id)', 20000000);
+            UPDATE thread_turns SET started_at=\(seconds - 6000), status='interrupted' WHERE turn_id='next-turn';
+            """)
+        func event(_ type: String, _ turn: String, started: Int, ended: Int? = nil) -> String {
+            let completion = ended.map { ",\"completed_at\":\($0)" } ?? ""
+            return """
+            {"type":"event_msg","payload":{"type":"\(type)","turn_id":"\(turn)","started_at":\(started)\(completion)}}
+            """ + "\n"
+        }
+        func append(_ text: String) throws {
+            let file = try FileHandle(forWritingTo: log)
+            defer { try? file.close() }
+            try file.seekToEnd()
+            try file.write(contentsOf: Data(text.utf8))
+        }
+        let reader = CodexRolloutActivity()
+        func read(observed: ThreadTurnState? = nil) throws -> CodexHistoryActivity.Snapshot {
+            try CodexHistoryActivity.read(home: home, desktopLaunchedAt: now.addingTimeInterval(-60), principal: principal,
+                observedTurns: observed.map { [id: $0] } ?? [:], rollout: reader, now: now)
+        }
+        // Place a lifecycle marker near the end of a file larger than the read
+        // cap, as with Codex compacting a long-running conversation.
+        let padding = String(repeating: "x", count: 9 * 1024 * 1024) + "\n"
+        try Data((padding + event("task_started", first, started: seconds - 30)).utf8).write(to: log)
+        var rows = try read()
+        let observed = rows.activities.first?.latestTurn
+        precondition(observed?.id == first && rows.activities.first?.isRunning == true)
+        var completions = 0
+        let monitor = ThreadActivityMonitor { _, _ in }
+        monitor.onCompletion = { _ in completions += 1 }
+        func apply(_ snapshot: CodexHistoryActivity.Snapshot) {
+            monitor.testHookHistorySnapshot(snapshot)
+            let deadline = Date().addingTimeInterval(0.03)
+            while Date() < deadline { _ = RunLoop.main.run(mode: .default, before: deadline) }
+        }
+        apply(rows)
+        let completion = event("task_complete", first, started: seconds - 30, ended: seconds - 10)
+        try append(String(completion.dropLast()))
+        rows = try read(observed: observed)
+        precondition(rows.activities.first?.isRunning == true, "A partial line cannot finish a task")
+        try append("\n" + event("task_started", next, started: seconds - 8))
+        rows = try read(observed: observed)
+        precondition(rows.activities.first?.latestTurn?.id == next && rows.activities.first?.isRunning == true)
+        precondition(rows.previousTurns.first?.latestTurn?.id == first && rows.previousTurns.first?.latestTurn?.status == "completed",
+                     "A new turn must not hide the recovered completion of an observed turn")
+        apply(rows)
+        apply(try read(observed: rows.activities.first?.latestTurn))
+        precondition(completions == 1, "The recovered completion should notify once")
+        try append(event("turn_aborted", next, started: seconds - 8, ended: seconds - 2))
+        rows = try read()
+        precondition(rows.activities.first?.latestTurn?.status == "interrupted" && rows.readIDs.isEmpty)
+        try Data().write(to: log, options: .atomic)
+        rows = try read()
+        precondition(rows.activities.isEmpty, "Replacing a rollout must discard the cached turn")
+        try append(event("task_started", next, started: seconds - 90))
+        rows = try read()
+        precondition(rows.activities.isEmpty, "A rollout cannot revive a task predating desktop launch")
+        try append(event("task_started", first, started: seconds - 3))
+        try execute(history, """
+            INSERT INTO thread_turns VALUES ('\(id)', '\(first)', 'failed', \(seconds - 3), \(seconds - 1), 100);
+            """)
+        rows = try read()
+        precondition(rows.activities.first?.latestTurn?.status == "failed",
+                     "A known terminal database result wins over a matching rollout start")
     }
 
     private static func execute(_ url: URL, _ sql: String) throws {
