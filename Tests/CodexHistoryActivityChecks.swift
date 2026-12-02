@@ -427,21 +427,22 @@ struct CodexHistoryActivityChecks {
         precondition(rows.activities.first?.latestTurn?.status == "failed",
                      "A known terminal database result wins over a matching rollout start")
 
-        try append(event("task_started", next, started: seconds - 2))
+        let retained = "00000000-0000-4000-8000-000000000014"
+        try append(event("task_started", retained, started: seconds - 2))
         try execute(history, """
-            INSERT INTO thread_turns VALUES ('\(id)', '\(next)', 'inProgress', \(seconds - 2), NULL, 101);
+            INSERT INTO thread_turns VALUES ('\(id)', '\(retained)', 'inProgress', \(seconds - 2), NULL, 101);
             """)
         let running = try read().activities.first?.latestTurn
-        precondition(running?.id == next && running?.status == "inProgress")
-        try append(event("task_complete", next, started: seconds - 2, ended: seconds - 1))
+        precondition(running?.id == retained && running?.status == "inProgress")
+        try append(event("task_complete", retained, started: seconds - 2, ended: seconds - 1))
         let afterRecency = now.addingTimeInterval(180)
         let finished = try read(observed: running, at: afterRecency).activities.first?.latestTurn
-        precondition(finished?.id == next && finished?.status == "completed")
+        precondition(finished?.id == retained && finished?.status == "completed")
         rows = try read(observed: finished, at: afterRecency)
         precondition(rows.activities.first?.latestTurn == finished,
                      "Stale projected running state must not replace an observed rollout completion")
         try execute(history, """
-            UPDATE thread_turns SET status='failed', completed_at=\(seconds - 1) WHERE turn_id='\(next)';
+            UPDATE thread_turns SET status='failed', completed_at=\(seconds - 1) WHERE turn_id='\(retained)';
             """)
         rows = try read(observed: finished, at: afterRecency)
         precondition(rows.activities.first?.latestTurn?.status == "failed",
