@@ -4,6 +4,9 @@ import UserNotifications
 @main struct NotificationChecks {
     static func main() {
         checkCompletionPersistenceWork()
+        checkUnrelatedIdleTurn()
+        checkApprovalAlongsideQuestions()
+        checkLateRequestTurn()
         var tracker = CompletionTracker()
         var reconnectTracker = CompletionTracker()
         var longTask = ThreadActivity(id: "long", title: "Long task", runtime: "active", unread: false, updatedAt: 1)
@@ -202,6 +205,72 @@ import UserNotifications
         }
 
         print("PASS: completion, failure, interruption, foreground banners, task overrides, kind gates, retry scopes, and provider icons")
+    }
+
+    private static func checkUnrelatedIdleTurn() {
+        var tracker = CompletionTracker()
+        var row = ThreadActivity(id: "thread", title: "", runtime: "active",
+            latestTurn: ThreadTurnState(key: "current", id: "current", status: "inProgress"),
+            unread: false, updatedAt: 1)
+        precondition(tracker.update([row], connected: true).isEmpty)
+        row.runtime = "idle"
+        row.latestTurn = ThreadTurnState(key: "old", id: "old", status: "completed")
+        row.unread = true
+        precondition(tracker.update([row], connected: true).isEmpty,
+                     "A runtime transition cannot complete another historical turn")
+        row.runtime = "active"
+        _ = tracker.update([row], connected: true)
+        row.runtime = "idle"
+        precondition(tracker.update([row], connected: true).isEmpty,
+                     "An old terminal status can also linger throughout a runtime transition")
+        row.latestTurn = ThreadTurnState(key: "current", id: "current", status: "completed")
+        let results = tracker.update([row], connected: true)
+        precondition(results.count == 1 && results[0].activity.latestTurn?.id == "current")
+        precondition(tracker.update([row], connected: true).isEmpty)
+    }
+
+    private static func checkApprovalAlongsideQuestions() {
+        for kind in [ThreadAttentionKind.answer, .mcp] {
+            let question = PendingThreadRequest(identity: "a-question", kind: kind)
+            let approval = PendingThreadRequest(identity: "z-approval", kind: .appApproval)
+            var tracker = AttentionTracker()
+            var row = ThreadActivity(id: "thread", title: "", runtime: "active",
+                activeFlags: ["waitingOnApproval"], pendingRequests: [question], unread: false, updatedAt: 1)
+            precondition(tracker.update([row], connected: true, now: 0).map(\.kind) == [kind])
+            precondition(tracker.pollTimeout(now: 0.25) == 250)
+            precondition(tracker.update([row], connected: true, now: 0.5).map(\.kind) == [.approval])
+            let next = PendingThreadRequest(identity: "b-question", kind: kind)
+            row.pendingRequests = [next]
+            precondition(tracker.update([row], connected: true, now: 1).map(\.requestIdentity) == [next.identity])
+            row.pendingRequests.insert(approval)
+            precondition(tracker.update([row], connected: true, now: 2).isEmpty,
+                         "Only the first identified approval may consume the generic alert")
+            let other = PendingThreadRequest(identity: "second-approval", kind: .approval)
+            row.pendingRequests.insert(other)
+            precondition(tracker.update([row], connected: true, now: 3).map(\.requestIdentity) == [other.identity])
+
+            tracker = AttentionTracker()
+            row.pendingRequests = [question]
+            _ = tracker.update([row], connected: true, now: 0)
+            row.pendingRequests.insert(approval)
+            precondition(tracker.update([row], connected: true, now: 0.25).map(\.kind) == [.appApproval])
+            precondition(!tracker.hasPendingFallback && tracker.update([row], connected: true, now: 1).isEmpty)
+        }
+    }
+
+    private static func checkLateRequestTurn() {
+        let wire: [[String: Any]] = [["method": "tool/requestUserInput", "id": 1]]
+        var tracker = AttentionTracker()
+        var row = ThreadActivity(id: "thread", title: "", runtime: "active",
+            pendingRequests: ThreadActivityMonitor.pendingRequests(in: wire), unread: false, updatedAt: 1)
+        precondition(tracker.update([row], connected: true).count == 1)
+        row.latestTurn = ThreadTurnState(key: "A", id: "A", status: "inProgress")
+        row.pendingRequests = ThreadActivityMonitor.pendingRequests(in: wire, turnID: "A")
+        precondition(tracker.update([row], connected: true).isEmpty,
+                     "Learning the turn ID later must not repeat the same pending request")
+        row.latestTurn = ThreadTurnState(key: "B", id: "B", status: "inProgress")
+        row.pendingRequests = ThreadActivityMonitor.pendingRequests(in: wire, turnID: "B")
+        precondition(tracker.update([row], connected: true).count == 1)
     }
 
     private static func checkPendingInputCompletion() {

@@ -31,10 +31,51 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
     private let readResetAuthorization: (@escaping (Bool) -> Void) -> Void
     private let addReset: (UNNotificationRequest, @escaping (Error?) -> Void) -> Void
     private let removeReset: ([String]) -> Void
+    private let readThreadRequests: (@escaping ([UNNotificationRequest]) -> Void) -> Void
+    private let removeThreadRequests: ([String]) -> Void
     private var resetSyncRequested = false
     private var pendingUpdateBuilds = Set<String>()
     var onUpdateNotificationOpened: (() -> Void)?
-    var isAttentionRequestCurrent: ((String, String?) -> Bool)?
+    enum CodexBannerAccount: Equatable {
+        case unresolved, signedOut
+        case workspace(String, generation: UUID, verified: Bool)
+
+        var scope: String? {
+            if case let .workspace(scope, _, _) = self { return scope }
+            return nil
+        }
+        var generation: UUID? {
+            if case let .workspace(_, generation, _) = self { return generation }
+            return nil
+        }
+    }
+    private var codexAccount = CodexBannerAccount.unresolved
+    // On A/B/A the OS can still return A's banners from before it was left.
+    private var retiredWorkspaces: Set<String> = []
+    private var loggedOutSinceLaunch = false
+    private var suspendedRetries: [() -> Void] = []
+    private let addThreadRequest: (UNNotificationRequest, @escaping (Error?) -> Void) -> Void
+
+    func selectCodexAccount(_ next: CodexBannerAccount) {
+        let old = codexAccount
+        guard old != next else { return }
+        let loginChanged = old.scope != next.scope || old.generation != next.generation
+        if let scope = old.scope, loginChanged {
+            retiredWorkspaces.insert(scope)
+            suspendedRetries.removeAll()
+        }
+        if next == .signedOut { loggedOutSinceLaunch = true }
+        codexAccount = next
+        if loginChanged || next == .signedOut {
+            removeStaleCodexNotifications()
+        }
+        if case .workspace(_, _, true) = next {
+            let retries = suspendedRetries
+            suspendedRetries.removeAll()
+            for retry in retries { retry() }
+        }
+    }
+    var isAttentionRequestCurrent: ((ThreadAttentionEvent) -> Bool)?
 
     init(settings: NotificationSettings = NotificationSettings(),
          threadPreferences: ThreadNotificationPreferences = .shared,
@@ -43,7 +84,10 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
          readPendingResets: ((@escaping ([UNNotificationRequest]) -> Void) -> Void)? = nil,
          readResetAuthorization: ((@escaping (Bool) -> Void) -> Void)? = nil,
          addReset: ((UNNotificationRequest, @escaping (Error?) -> Void) -> Void)? = nil,
-         removeReset: (([String]) -> Void)? = nil) {
+         removeReset: (([String]) -> Void)? = nil,
+         readThreadRequests: ((@escaping ([UNNotificationRequest]) -> Void) -> Void)? = nil,
+         removeThreadRequests: (([String]) -> Void)? = nil,
+         addThreadRequest: ((UNNotificationRequest, @escaping (Error?) -> Void) -> Void)? = nil) {
         notificationSettings = settings
         self.threadPreferences = threadPreferences
         resetCreditExpiry = ResetCreditExpiryNotifications(settings: settings)
@@ -60,10 +104,15 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
         self.addReset = addReset ?? { request, completion in
             NotificationDelivery.shared.add(request, duration: settings.notificationPlaybackDuration, completion: completion)
         }
-        self.removeReset = removeReset ?? { ids in
-            ids.forEach { NotificationDelivery.shared.cancel($0) }
-            UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ids)
-            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
+        self.removeReset = removeReset ?? Self.removeRequests
+        self.removeThreadRequests = removeThreadRequests ?? Self.removeRequests
+        self.addThreadRequest = addThreadRequest ?? { request, completion in
+            NotificationDelivery.shared.add(request, duration: settings.notificationPlaybackDuration, completion: completion)
+        }
+        self.readThreadRequests = readThreadRequests ?? { receive in
+            let center = UNUserNotificationCenter.current()
+            center.getPendingNotificationRequests(completionHandler: receive)
+            center.getDeliveredNotifications { receive($0.map(\.request)) }
         }
         super.init()
         settings.onChange = { [weak self] in self?.notificationSettingsDidChange() }
@@ -140,6 +189,7 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
 
     func start(requestAuthorization: Bool = true) {
         center.delegate = self
+        removeStaleCodexNotifications()
         autoCleanup.synchronize()
         resetCreditExpiry.start()
         // Cancel legacy timers even when the first fetch fails or the app is offline.
@@ -152,7 +202,15 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
     }
 
     private func threadUserInfo(_ activity: ThreadActivity) -> [String: Any] {
-        var info: [String: Any] = ["threadID": activity.id]
+        var info: [String: Any] = ["threadID": activity.id, "threadProvider": activity.provider.rawValue]
+        if activity.provider == .codex {
+            if case let .workspace(scope, generation, true) = codexAccount {
+                info["codexWorkspace"] = scope
+                info["codexActivitySession"] = generation.uuidString
+            } else {
+                info["codexActivitySession"] = ""
+            }
+        }
         if let urlString = activity.url?.absoluteString { info["threadURL"] = urlString }
         // Retries must check the original task, even after this chat starts a new turn.
         if let scope = ThreadNotificationPreferences.scope(for: activity) { info["notificationScope"] = scope }
@@ -234,7 +292,7 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
         content.userInfo["notificationKind"] = kind.rawValue
         if let identity = event.requestIdentity { content.userInfo["requestIdentity"] = identity }
         submit(UNNotificationRequest(identifier: "attention-\(activity.id)-\(UUID().uuidString)",
-                                     content: content, trigger: nil))
+                                     content: content, trigger: nil), attention: event)
     }
 
     func scheduleResets(_ quota: Quota, account: CodexAccount?, requestStartedAt: Date? = nil) {
@@ -432,16 +490,66 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
         reconcileResets()
     }
 
-    private func submit(_ request: UNNotificationRequest, attempt: Int = 0) {
-        guard !readCleanup.wasRead(request) else { return }
-        NotificationDelivery.shared.add(request, duration: notificationSettings.notificationPlaybackDuration) { [weak self] error in
+    private enum BannerUse { case storage, interaction, submission }
+
+    private func allows(_ request: UNNotificationRequest, for use: BannerUse) -> Bool {
+        let info = request.content.userInfo
+        if let provider = info["threadProvider"] as? String, provider != AIProvider.codex.rawValue { return true }
+        let workspace = info["codexWorkspace"] as? String
+        let session = info["codexActivitySession"] as? String
+        if workspace != nil || session != nil {
+            switch codexAccount {
+            case .unresolved:
+                guard use == .storage, let workspace else { return false }
+                return !loggedOutSinceLaunch && !retiredWorkspaces.contains(workspace)
+            case .signedOut:
+                return false
+            case let .workspace(scope, generation, verified):
+                if use == .interaction && !verified { return false }
+                if let workspace, workspace != scope { return false }
+                if use == .submission || workspace == nil || loggedOutSinceLaunch || retiredWorkspaces.contains(scope) {
+                    return session == generation.uuidString
+                }
+                return true
+            }
+        }
+        guard let id = info["threadID"] as? String,
+              ["completion-", "attention-", "failure-"].contains(where: request.identifier.hasPrefix) else { return true }
+        if let url = info["threadURL"] as? String { return URL(string: url)?.scheme != "codex" }
+        // Before provider URLs, the threadID-only UUID payload opened a Codex chat.
+        return UUID(uuidString: id) == nil
+    }
+
+    func isCurrentSession(_ request: UNNotificationRequest) -> Bool {
+        allows(request, for: .interaction)
+    }
+
+    private static func removeRequests(_ ids: [String]) {
+        ids.forEach { NotificationDelivery.shared.cancel($0) }
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: ids)
+        center.removeDeliveredNotifications(withIdentifiers: ids)
+    }
+
+    private func removeStaleCodexNotifications() {
+        // OS snapshots can finish after the workspace changes or authentication resumes.
+        readThreadRequests { [weak self] requests in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let ids = requests.filter { !self.allows($0, for: .storage) }.map(\.identifier)
+                if !ids.isEmpty { self.removeThreadRequests(ids) }
+            }
+        }
+    }
+
+    private func submit(_ request: UNNotificationRequest, attention: ThreadAttentionEvent? = nil, attempt: Int = 0) {
+        guard allows(request, for: .submission), !readCleanup.wasRead(request) else { return }
+        addThreadRequest(request) { [weak self] error in
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 // An OS submission can finish after the task has already been read.
-                if self.readCleanup.wasRead(request) {
-                    self.center.removeDeliveredNotifications(withIdentifiers: [request.identifier])
-                    self.center.removePendingNotificationRequests(withIdentifiers: [request.identifier])
-                    NotificationDelivery.shared.cancel(request.identifier)
+                if !self.allows(request, for: .submission) || self.readCleanup.wasRead(request) {
+                    self.removeThreadRequests([request.identifier])
                     return
                 }
                 guard let error else {
@@ -451,20 +559,25 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
                 NSLog("PlusCodex notification failed: %@", error.localizedDescription)
                 guard attempt < 2 else { return }
                 DispatchQueue.main.asyncAfter(deadline: .now() + Double((attempt + 1) * 5)) { [weak self] in
-                    guard let self else { return }
-                    let kind: NotificationKind = request.identifier.hasPrefix("completion-") ? .completion
-                        : request.identifier.hasPrefix("failure-") ? .failure
-                        : NotificationKind(rawValue: request.content.userInfo["notificationKind"] as? String ?? "") ?? .approval
-                    guard self.isThreadNotificationEnabled(kind,
-                        scope: request.content.userInfo["notificationScope"] as? String) else { return }
-                    if request.identifier.hasPrefix("attention-") {
-                        guard let id = request.content.userInfo["threadID"] as? String,
-                              self.isAttentionRequestCurrent?(id, request.content.userInfo["requestIdentity"] as? String) == true else { return }
-                    }
-                    self.submit(request, attempt: attempt + 1)
+                    self?.retry(request, attention: attention, attempt: attempt + 1)
                 }
             }
         }
+    }
+
+    private func retry(_ request: UNNotificationRequest, attention: ThreadAttentionEvent?, attempt: Int) {
+        guard allows(request, for: .submission) else { return }
+        if request.content.userInfo["threadProvider"] as? String == AIProvider.codex.rawValue,
+           case .workspace(_, _, false) = codexAccount {
+            suspendedRetries.append { [weak self] in self?.retry(request, attention: attention, attempt: attempt) }
+            return
+        }
+        let kind: NotificationKind = request.identifier.hasPrefix("completion-") ? .completion
+            : request.identifier.hasPrefix("failure-") ? .failure
+            : NotificationKind(rawValue: request.content.userInfo["notificationKind"] as? String ?? "") ?? .approval
+        guard isThreadNotificationEnabled(kind, scope: request.content.userInfo["notificationScope"] as? String) else { return }
+        if let attention, isAttentionRequestCurrent?(attention) != true { return }
+        submit(request, attention: attention, attempt: attempt)
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
@@ -473,8 +586,9 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
         // frontmost never suppresses a notification from this app either. Give
         // AppKit its decision while a menu or modal window is tracking input.
         RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) { [weak self] in
-            completionHandler(self?.readCleanup.wasRead(notification.request) == true
-                ? [] : Self.foregroundPresentationOptions)
+            let request = notification.request
+            let suppressed = self?.isCurrentSession(request) == false || self?.readCleanup.wasRead(request) == true
+            completionHandler(suppressed ? [] : Self.foregroundPresentationOptions)
         }
         CFRunLoopWakeUp(CFRunLoopGetMain())
     }
@@ -486,12 +600,16 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
             DispatchQueue.main.async { [weak self] in self?.onUpdateNotificationOpened?() }
         }
         if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
-            let userInfo = response.notification.request.content.userInfo
-            if let urlString = userInfo["threadURL"] as? String, let url = URL(string: urlString) {
-                DispatchQueue.main.async { NSWorkspace.shared.open(url) }
-            } else if let id = userInfo["threadID"] as? String,
-                      UUID(uuidString: id) != nil, let url = URL(string: "codex://threads/\(id)") {
-                DispatchQueue.main.async { NSWorkspace.shared.open(url) }
+            let request = response.notification.request
+            DispatchQueue.main.async { [weak self] in
+                guard self?.isCurrentSession(request) == true else { return }
+                let userInfo = request.content.userInfo
+                if let urlString = userInfo["threadURL"] as? String, let url = URL(string: urlString) {
+                    NSWorkspace.shared.open(url)
+                } else if let id = userInfo["threadID"] as? String,
+                          UUID(uuidString: id) != nil, let url = URL(string: "codex://threads/\(id)") {
+                    NSWorkspace.shared.open(url)
+                }
             }
         }
         completionHandler()

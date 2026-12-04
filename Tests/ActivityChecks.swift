@@ -1,8 +1,11 @@
 import AppKit
+import SQLite3
 
 @main
 struct ActivityChecks {
-    static func main() {
+    static func main() throws {
+        try checkSilentTurnRecovery()
+        try checkConnectedWorkspaceResume()
         precondition(ThreadRecoveryPolicy.shouldRefreshReadState(runtime: "idle", unread: true,
             awaitingSnapshot: false, recoveryDue: false))
         precondition(!ThreadRecoveryPolicy.shouldRefreshReadState(runtime: "idle", unread: false,
@@ -209,6 +212,10 @@ struct ActivityChecks {
         precondition(!row.testHookHovered, "Detaching a menu row must clear stale hover")
         print("PASS: visibility, deep links, empty/list layout")
 
+        checkAccountDelivery()
+        checkLongMetadataGap()
+        checkWorkspaceRecords()
+
         if CommandLine.arguments.contains("--live") {
             var receivedRunning = false
             let monitor = ThreadActivityMonitor { rows, connected in
@@ -223,5 +230,270 @@ struct ActivityChecks {
             precondition(receivedRunning, "No running task received in menu tracking mode")
             print("PASS: live running task delivered in menu tracking mode")
         }
+    }
+
+    private static func checkLongMetadataGap() {
+        let email = UUID().uuidString
+        let principal = CodexActivityPrincipal(userID: "user", accountID: "A")
+        var now = Date()
+        var delivered = [String]()
+        let monitor = ThreadActivityMonitor(eventClock: { now }) { _, _ in }
+        monitor.onArchive = { delivered.append($0) }
+        func queue(_ id: String) {
+            monitor.testHookHistorySnapshot(.init(activities: [], readIDs: [], archivedIDs: [id]))
+        }
+        func drain() { RunLoop.main.run(until: Date().addingTimeInterval(0.03)) }
+
+        monitor.selectAccount(email)
+        queue("never-verified")
+        drain()
+        monitor.selectAccount(email, principal: principal)
+        precondition(delivered.isEmpty, "A legacy account cannot replay unverifiable callbacks")
+        for index in 0..<140 { queue(String(index)) }
+        monitor.selectAccount(email)
+        drain()
+        monitor.selectAccount(email, principal: principal)
+        precondition(delivered == (12..<140).map(String.init))
+        queue("expired")
+        monitor.selectAccount(email)
+        drain()
+        now = now.addingTimeInterval(121)
+        monitor.selectAccount(email, principal: principal)
+        precondition(!delivered.contains("expired"))
+        print("PASS: never-verified callbacks, bounded short-gap recovery and long-gap expiry")
+    }
+
+    private static func checkWorkspaceRecords() {
+        let suite = "workspace-records." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let email = "same@example.invalid"
+        let first = ThreadRecordScope.activityAccount(email, .init(userID: "user", accountID: "A"))
+        let other = ThreadRecordScope.activityAccount(email, .init(userID: "user", accountID: "a"))
+        let now = Date()
+        let task = ThreadActivity(id: "chat", title: "task", runtime: "idle",
+            latestTurn: .init(key: "turn", id: "turn", status: "completed",
+                              startedAtMs: now.timeIntervalSince1970 * 1000),
+            unread: true, updatedAt: now.timeIntervalSince1970)
+        func observe(_ account: String) -> (alreadyRead: Bool, completions: Int) {
+            var receipts = ThreadActivityReadReceipts(defaults: defaults, account: account)
+            var tracker = CompletionTracker(defaults: defaults, account: account)
+            let alreadyRead = receipts.visibleRows([task]).isEmpty
+            receipts.acknowledge(task)
+            var running = task
+            running.runtime = "active"
+            running.latestTurn?.status = "inProgress"
+            _ = tracker.update([running], connected: true, now: now)
+            return (alreadyRead, tracker.update([task], connected: true, now: now).count)
+        }
+        precondition(observe(email) == (false, 1))
+        precondition(observe(first) == (false, 1))
+        precondition(observe(first) == (true, 0))
+        precondition(observe(other) == (false, 1))
+        precondition(observe(email) == (true, 0), "Unscoped records remain intact for rollback")
+        print("PASS: workspace persistence across relaunch, opaque ID case, isolated legacy email records")
+    }
+
+    private static func checkAccountDelivery() {
+        let first = CodexActivityPrincipal(userID: "user", accountID: "workspace-A")
+        let other = CodexActivityPrincipal(userID: first.userID, accountID: "workspace-B")
+        for switchWorkspace in [false, true] {
+            let email = "activity-\(UUID().uuidString)@example.invalid"
+            let scope = ThreadRecordScope.activityAccount(email, first)
+            defer { UserDefaults.standard.removeObject(forKey: "threadCompletionTurns.v2." + ThreadRecordScope.key(scope)) }
+            var completed = [String](), approvals = [String]()
+            let monitor = ThreadActivityMonitor { _, _ in }
+            monitor.onCompletion = { completed.append($0.id) }
+            monitor.onAttention = { approvals.append($0.activity.id) }
+            monitor.selectAccount(email, principal: first)
+            var task = ThreadActivity(id: UUID().uuidString, title: "first", runtime: "active",
+                latestTurn: .init(key: "t", id: "t", status: "inProgress"), unread: false, updatedAt: 1)
+            monitor.testHookHistorySnapshot(.init(activities: [task], readIDs: [], archivedIDs: []))
+            task.runtime = "idle"
+            task.unread = true
+            task.latestTurn?.status = "completed"
+            let waiting = ThreadActivity(id: UUID().uuidString, title: "pending", runtime: "active",
+                pendingRequests: [.init(identity: "q", kind: .approval)], unread: false, updatedAt: 2)
+            let batch = CodexHistoryActivity.Snapshot(activities: [task, waiting], readIDs: [], archivedIDs: [])
+            monitor.testHookHistorySnapshot(batch)
+            monitor.selectAccount(email)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+            precondition(completed.isEmpty && approvals.isEmpty)
+            if switchWorkspace { monitor.selectAccount(email, principal: other) }
+            monitor.selectAccount(email, principal: first)
+            if !switchWorkspace { monitor.testHookHistorySnapshot(batch) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+            precondition(completed == (switchWorkspace ? [] : [task.id]))
+            precondition(approvals == (switchWorkspace ? [] : [waiting.id]))
+        }
+        print("PASS: queued completion and approval resume once for the same workspace and expire across A-B-A")
+    }
+
+    private static func checkConnectedWorkspaceResume() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let sessions = home.appendingPathComponent("sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        var state: OpaquePointer?, history: OpaquePointer?
+        precondition(sqlite3_open(home.appendingPathComponent("state_5.sqlite").path, &state) == SQLITE_OK)
+        precondition(sqlite3_open(home.appendingPathComponent("thread_history_1.sqlite").path, &history) == SQLITE_OK)
+        defer { sqlite3_close(state); sqlite3_close(history) }
+        func sql(_ db: OpaquePointer?, _ query: String) { precondition(sqlite3_exec(db, query, nil, nil, nil) == SQLITE_OK) }
+        sql(state, """
+            CREATE TABLE threads(id TEXT PRIMARY KEY, name, title, archived, source, history_mode,
+                updated_at, recency_at_ms, creator_user_id, creator_account_id, originator, rollout_path);
+            CREATE TABLE thread_read_receipts(thread_id TEXT PRIMARY KEY, first_unread_turn, last_published_turn);
+            """)
+        sql(history, "CREATE TABLE thread_turns(thread_id,turn_id,status,started_at,completed_at,rollout_ordinal)")
+        let own = UUID().uuidString, chat = UUID().uuidString, turn = UUID().uuidString, other = UUID().uuidString
+        let log = sessions.appendingPathComponent("resume.jsonl")
+        let email = UUID().uuidString
+        let a = CodexActivityPrincipal(userID: "u", accountID: "A")
+        let b = CodexActivityPrincipal(userID: "u", accountID: "B")
+        defer {
+            for principal in [a, b] {
+                let key = ThreadRecordScope.key(ThreadRecordScope.activityAccount(email, principal))
+                UserDefaults.standard.removeObject(forKey: "threadCompletionTurns.v2." + key)
+            }
+        }
+        var rows: [ThreadActivity] = [], approvals: [String] = [], completed: [String] = [], reads: [String] = []
+        let monitor = ThreadActivityMonitor { incoming, _ in rows = incoming }
+        monitor.onAttention = { approvals.append($0.activity.id) }
+        monitor.onCompletion = { completed.append($0.latestTurn!.id) }
+        monitor.onRead = { reads.append($0.latestTurn!.id) }
+        monitor.selectAccount(email, principal: a)
+        monitor.testHookDisconnected()
+        monitor.selectAccount(email, principal: b)
+        monitor.testHookDisconnected()
+        let cutoff = monitor.testHookLegacyHistoryNotBefore!
+        let now = cutoff.addingTimeInterval(1)
+        let started = now.timeIntervalSince1970
+        var launchChecks = 0
+        func launch() -> Date {
+            launchChecks += 1
+            return cutoff.addingTimeInterval(-60)
+        }
+        func poll(at date: Date) {
+            monitor.refreshConnectedActivity(state: state, home: home, desktopLaunchedAt: launch(), now: date)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        let ownState: [String: Any] = ["title": "B-owned", "threadRuntimeStatus": ["type": "active"],
+            "requests": [["id": 1, "method": "tool/requestUserInput"] as [String: Any]]]
+        _ = try monitor.testHookReceive(["type": "broadcast", "method": "thread-stream-state-changed",
+            "version": 13, "sourceClientId": "B", "params": ["hostId": "local", "conversationId": own,
+            "change": ["type": "snapshot", "revision": 1, "conversationState": ownState] as [String: Any]] as [String: Any]], following: own)
+        poll(at: now)
+        precondition(launchChecks == 0 && rows.map(\.id) == [own] && approvals == [own])
+        let path = log.path.replacingOccurrences(of: "'", with: "''")
+        sql(state, """
+            INSERT INTO threads VALUES ('\(chat)',NULL,'Tibo',0,'vscode','paginated',\(started),0,'u','A','Codex Desktop','\(path)');
+            INSERT INTO threads VALUES ('\(other)',NULL,'A-private',0,'vscode','paginated',\(started),0,'u','A','Codex Desktop','\(path)');
+            """)
+        let header = #"{"type":"session_meta","payload":{"id":"\#(chat)","originator":"Codex Desktop","source":"vscode"}}"# + "\n"
+        func start(_ timestamp: Double) -> String {
+            #"{"type":"event_msg","payload":{"type":"task_started","turn_id":"\#(turn)","started_at":\#(timestamp),"turn_attribution":{"turn_trigger":"composer","root_turn_id":"\#(turn)","parent_turn_id":null}}}"# + "\n"
+        }
+        try Data((header + start(started - 10)).utf8).write(to: log, options: .atomic)
+        poll(at: now)
+        precondition(rows.map(\.id) == [own], "A root turn before the workspace switch cannot expose either title")
+        try Data((header + start(started)).utf8).write(to: log, options: .atomic)
+        poll(at: now)
+        precondition(Set(rows.map(\.id)) == [own, chat] && rows.first(where: { $0.id == chat })?.latestTurn?.id == turn)
+        precondition(rows.first(where: { $0.id == own })?.pendingRequests.count == 1)
+        let childID = UUID().uuidString
+        let child = #"{"type":"event_msg","payload":{"type":"task_started","turn_id":"\#(childID)","started_at":\#(started + 1),"turn_attribution":{"turn_trigger":"composer","root_turn_id":"\#(turn)","parent_turn_id":"\#(turn)"}}}"# + "\n"
+        try Data((header + start(started) + child).utf8).write(to: log, options: .atomic)
+        poll(at: now)
+        precondition(rows.map(\.id) == [own] && completed.isEmpty, "Trust must not carry from a root into a later child turn")
+        try Data((header + start(started)).utf8).write(to: log, options: .atomic)
+        poll(at: now)
+        let later = now.addingTimeInterval(150)
+        let end = #"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"\#(turn)","started_at":\#(started),"completed_at":\#(later.timeIntervalSince1970)}}"# + "\n"
+        try Data((header + start(started) + end).utf8).write(to: log, options: .atomic)
+        sql(state, "INSERT INTO thread_read_receipts VALUES ('\(chat)','\(turn)','\(turn)')")
+        poll(at: later)
+        poll(at: later)
+        precondition(completed == [turn] && rows.first(where: { $0.id == chat })?.unread == true)
+        sql(state, "UPDATE thread_read_receipts SET first_unread_turn=NULL")
+        poll(at: later)
+        precondition(reads == [turn] && rows.map(\.id) == [own] && approvals == [own])
+        print("PASS: healthy IPC retains B approval, verifies only the post-switch foreign root and tracks its completion/read")
+    }
+
+    private static func checkSilentTurnRecovery() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        func execute(_ file: String, _ sql: String) {
+            var db: OpaquePointer?
+            precondition(sqlite3_open(home.appendingPathComponent(file).path, &db) == SQLITE_OK)
+            defer { sqlite3_close(db) }
+            precondition(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+        }
+        let id = UUID().uuidString, foreign = UUID().uuidString, other = UUID().uuidString
+        execute("state_5.sqlite", """
+            CREATE TABLE threads (id TEXT PRIMARY KEY, creator_user_id TEXT, creator_account_id TEXT,
+                                  archived INTEGER, source TEXT, history_mode TEXT);
+            CREATE TABLE thread_read_receipts (thread_id TEXT PRIMARY KEY, first_unread_turn TEXT, last_published_turn TEXT);
+            INSERT INTO threads VALUES ('\(id)','U','A',0,'vscode','paginated'),
+                                       ('\(foreign)','U','B',0,'vscode','paginated'),
+                                       ('\(other)','U','A',0,'vscode','paginated');
+            INSERT INTO thread_read_receipts VALUES ('\(id)','seen','seen');
+            """)
+        execute("thread_history_1.sqlite", """
+            CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, status TEXT, completed_at INTEGER,
+                                       PRIMARY KEY(thread_id, turn_id));
+            INSERT INTO thread_turns VALUES ('\(id)','seen','completed',3),
+                                            ('\(foreign)','seen','completed',3),
+                                            ('\(other)','another','completed',3);
+            """)
+        var rows = [ThreadActivity]()
+        var completions = [String]()
+        let monitor = ThreadActivityMonitor { updates, _ in rows = updates }
+        monitor.onCompletion = { row in completions.append(row.id) }
+        let principal = CodexActivityPrincipal(userID: "U", accountID: "A")
+        let account = UUID().uuidString
+        let scope = ThreadRecordScope.activityAccount(account, principal)
+        defer { UserDefaults.standard.removeObject(forKey: "threadCompletionTurns.v2." + ThreadRecordScope.key(scope)) }
+        monitor.selectAccount(account, principal: principal)
+        monitor.testHookDisconnected()
+        func receive(_ id: String, change: [String: Any]) throws {
+            _ = try monitor.testHookReceive(["type": "broadcast", "method": "thread-stream-state-changed",
+                "version": 13, "sourceClientId": "fixture", "params": [
+                    "hostId": "local", "conversationId": id, "change": change] as [String: Any]], following: id)
+        }
+        let state: [String: Any] = ["threadRuntimeStatus": ["type": "active"], "hasUnreadTurn": false,
+            "turnHistory": ["history": ["entitiesByKey": ["key": [
+                "turnId": "seen", "status": "inProgress", "turnStartedAtMs": 1000] as [String: Any]]]]]
+        let snapshot: [String: Any] = ["type": "snapshot", "revision": 1, "conversationState": state]
+        for thread in [id, foreign, other] { try receive(thread, change: snapshot) }
+        let now = ProcessInfo.processInfo.systemUptime
+        func drain() { RunLoop.main.run(until: Date().addingTimeInterval(0.03)) }
+        monitor.refreshConnectedTurns(home: home, now: now)
+        drain()
+        precondition(completions.isEmpty && rows.count == 3 && rows.allSatisfy(\.isRunning))
+        monitor.refreshConnectedTurns(home: home.appendingPathComponent("unavailable"), now: now + 11)
+        monitor.refreshConnectedTurns(home: home, now: now + 12)
+        drain()
+        precondition(completions.isEmpty && rows.allSatisfy(\.isRunning),
+                     "An unavailable history database must preserve IPC state and respect the retry interval")
+        monitor.refreshConnectedTurns(home: home, now: now + 22)
+        drain()
+        precondition(completions == [id])
+        precondition(rows.contains { $0.id == id && $0.unread && !$0.isRunning && $0.latestTurn?.status == "completed" })
+        precondition(Set(rows.filter(\.isRunning).map(\.id)) == [foreign, other],
+                     "A foreign account or a different terminal turn cannot resolve a running turn")
+        try receive(id, change: snapshot)
+        drain()
+        precondition(rows.contains { $0.id == id && $0.unread && !$0.isRunning },
+                     "A replayed in-progress snapshot must not resurrect the recovered turn")
+        try receive(id, change: ["type": "patches", "baseRevision": 1, "revision": 2, "patches": [
+            ["path": ["turnHistory", "history", "entitiesByKey", "next"], "value": [
+                "turnId": "next", "status": "inProgress", "turnStartedAtMs": 2000] as [String: Any]] as [String: Any]]])
+        monitor.refreshConnectedTurns(home: home, now: now + 33)
+        drain()
+        precondition(completions == [id] && rows.contains { $0.id == id && $0.isRunning && $0.latestTurn?.id == "next" },
+                     "The next partial IPC revision must retain its active runtime and its own turn identity")
+        print("PASS: healthy IPC silent-turn recovery, account and turn isolation, stale replay and resumed patches")
     }
 }

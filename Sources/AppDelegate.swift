@@ -33,11 +33,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var builtItems: StatusMenuBuilder.Items?
     private var readReceipts = ThreadActivityReadReceipts()
     private var recordAccount: String?
-    private func selectRecordAccount(_ identity: String?, principal: CodexActivityPrincipal? = nil) {
+    private var recordScope: String?
+    private var recordSession = UUID()
+    private var recordSuspended = false
+
+    private func selectRecordAccount(_ identity: String?, principal: CodexActivityPrincipal? = nil,
+                                     signedOut: Bool = false) {
+        let scope = identity.flatMap { email in principal.map { ThreadRecordScope.activityAccount(email, $0) } }
+        let changed = recordAccount != identity || (scope != nil && scope != recordScope)
+        let suspended = scope == nil
+        if changed {
+            recordAccount = identity
+            recordScope = scope
+            recordSession = UUID()
+            readReceipts = scope.map { ThreadActivityReadReceipts(defaults: .standard, account: $0) } ?? ThreadActivityReadReceipts()
+        }
+        let updateMenu = changed || recordSuspended != suspended
+        recordSuspended = suspended
+        if let recordScope {
+            notifications.selectCodexAccount(.workspace(recordScope, generation: recordSession, verified: !suspended))
+        } else {
+            notifications.selectCodexAccount(signedOut ? .signedOut : .unresolved)
+        }
+        if updateMenu {
+            activities.removeAll()
+            activityConnected = false
+            updateActivityView()
+        }
         activityMonitor?.selectAccount(identity, principal: principal)
-        guard recordAccount != identity else { return }
-        recordAccount = identity
-        readReceipts = identity.map { ThreadActivityReadReceipts(defaults: .standard, account: $0) } ?? ThreadActivityReadReceipts()
+    }
+
+    // account/read is optional and quota failures also occur offline. Only the
+    // CLI's explicit signed-out result authorizes removing stored task banners.
+    static func codexIsSignedOut(binary: String? = CLIInstallation.executable(.codex)) -> Bool {
+        guard let binary else { return false }
+        let command = Process(), output = Pipe()
+        command.executableURL = URL(fileURLWithPath: binary)
+        command.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+        command.arguments = ["login", "status"]
+        command.standardInput = FileHandle.nullDevice
+        command.standardOutput = output
+        command.standardError = output
+        let finished = DispatchSemaphore(value: 0)
+        command.terminationHandler = { _ in finished.signal() }
+        do { try command.run() } catch { return false }
+        guard finished.wait(timeout: .now() + 3) == .success else {
+            if command.isRunning { command.terminate() }
+            return false
+        }
+        guard command.terminationStatus == 1 else { return false }
+        return String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) == "Not logged in"
     }
     private let notificationSettings = NotificationSettings()
     private lazy var notifications = AppNotifications(settings: notificationSettings)
@@ -160,7 +206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         catch { NSLog("PlusCodex login item: %@", error.localizedDescription) }
         updater.start()
         activityMonitor = ThreadActivityMonitor { [weak self] activities, connected in
-            guard let self else { return }
+            guard let self, !self.recordSuspended else { return }
             self.activities = activities
             self.activityConnected = connected
             self.updateActivityView()
@@ -193,16 +239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.activityCompatibilityIssue = incompatible
             self.updateActivityView()
         }
-        notifications.isAttentionRequestCurrent = { [weak self] id, identity in
-            guard let self else { return false }
-            if self.activityConnected,
-               let activity = self.activities.first(where: { $0.id == id }),
-               activity.stateConfirmed {
-                if let identity { return activity.pendingRequests.contains { $0.identity == identity } }
-                return activity.isWaitingForApproval
-            }
-            return self.extraProviders.contains { $0.isAttentionRequestCurrent(id: id, identity: identity) }
-        }
+        notifications.isAttentionRequestCurrent = { [weak self] in self?.isAttentionRequestCurrent($0) == true }
         activityMonitor?.start()
         timer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
             self?.render()
@@ -219,6 +256,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
             self?.permissionOnboarding.checkIfNeeded()
         }
+    }
+
+    private func isAttentionRequestCurrent(_ event: ThreadAttentionEvent) -> Bool {
+        let original = event.activity
+        if original.provider == .codex {
+            guard activityConnected, let turn = original.latestTurn?.id,
+                  let row = activities.first(where: { $0.id == original.id }),
+                  row.stateConfirmed, row.latestTurn?.id == turn else { return false }
+            if let identity = event.requestIdentity {
+                return row.pendingRequests.contains { $0.identity == identity && $0.kind == event.kind }
+            }
+            return row.isWaitingForApproval
+        }
+        return extraProviders.first { $0.provider == original.provider }?
+            .isAttentionRequestCurrent(id: original.id, identity: event.requestIdentity) == true
     }
 
     @objc private func codexApplicationActivated(_ notification: Notification) {
@@ -239,9 +291,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func checkCodexLoginChange() {
         let revision = CodexAuthRevision.current()
         guard revision != codexAuthRevision else { return }
+        invalidateCodexRevision(revision)
+        if providerSettings.enabled(.codex) { requestRefresh(retryWhenBusy: true) }
+    }
+
+    private func invalidateCodexRevision(_ revision: CodexAuthRevision) {
         codexAuthRevision = revision
         notifications.invalidateResetAccount()
-        selectRecordAccount(nil)
+        // A token refresh also replaces auth.json. Suspend delivery until the
+        // next account/read can distinguish a rotation from a workspace switch.
+        selectRecordAccount(recordAccount)
+        if offline || !providerSettings.enabled(.codex) {
+            // No quota fetch will check this revision while polling is disabled.
+            let session = recordSession
+            DispatchQueue.global(qos: .utility).async {
+                guard Self.codexIsSignedOut() else { return }
+                DispatchQueue.main.async {
+                    guard self.recordSuspended, self.recordSession == session,
+                          CodexAuthRevision.current() == revision else { return }
+                    self.selectRecordAccount(nil, signedOut: true)
+                }
+            }
+        }
         schedulingQuota = nil
         resetSchedule.invalidateAccount()
         quota = nil
@@ -249,7 +320,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updatedAt = nil
         failure = nil
         render()
-        if providerSettings.enabled(.codex) { requestRefresh(retryWhenBusy: true) }
     }
 
     @objc private func wokeFromSleep() {
@@ -282,7 +352,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let requestRevision = CodexAuthRevision.current()
         let requestStartedAt = Date()
         lastRefreshStartedAt = requestStartedAt
-        codexAuthRevision = requestRevision
+        if requestRevision != codexAuthRevision { invalidateCodexRevision(requestRevision) }
         refreshGeneration += 1
         let generation = refreshGeneration
         fetching = true
@@ -301,21 +371,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 CFRunLoopWakeUp(CFRunLoopGetMain())
             } }
+            let snapshot = try? result.get()
+            let signedOut = snapshot?.account?.email == nil && snapshot?.activityPrincipal == nil && Self.codexIsSignedOut()
             RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) {
                 self.fetching = false
-                let authChanged = CodexAuthRevision.current() != requestRevision
-                if authChanged {
-                    self.notifications.invalidateResetAccount()
-                    self.selectRecordAccount(nil)
-                    self.codexAuthRevision = CodexAuthRevision.current()
-                    self.schedulingQuota = nil
-                    self.resetSchedule.invalidateAccount()
-                    self.quota = nil
-                    self.account = nil
-                    self.updatedAt = nil
-                    self.failure = nil
+                let revision = CodexAuthRevision.current()
+                if revision != requestRevision {
+                    self.invalidateCodexRevision(revision)
                     self.refreshPending = true
                 } else if self.providerSettings.enabled(.codex) {
+                    if signedOut { self.selectRecordAccount(nil, signedOut: true) }
                     switch result {
                 case .success(let snapshot):
                     self.notifications.checkThresholds(snapshot.quota, account: snapshot.account)
@@ -336,7 +401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.codexExecutableMissing = false
                     self.settingsWindow.update(.codex, status: snapshot.account?.email ?? L10n.text("연결됨 · 사용량 조회 완료"))
                     if let identity = self.resetSchedule.resolvedAccount {
-                        self.selectRecordAccount(identity, principal: snapshot.activityPrincipal)
+                        if !signedOut { self.selectRecordAccount(identity, principal: snapshot.activityPrincipal) }
                         self.wakeSettings.selectAccount(identity)
                         self.wakeScheduler.tick(quota: snapshot.quota, offline: self.offline,
                                                 quotaFetchedAt: refreshedAt, now: refreshedAt)
@@ -623,7 +688,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !menuTracking, activityItem?.isHidden == false { activityItem?.isHidden = true }
             return
         }
-        let visible = readReceipts.visibleRows(activities)
+        let visible = recordSuspended ? [] : readReceipts.visibleRows(activities)
         if let view = activityItem?.view as? ThreadActivityView {
             view.update(activities: visible, preserveHeight: menuTracking, connected: activityConnected,
                         incompatible: activityCompatibilityIssue)
