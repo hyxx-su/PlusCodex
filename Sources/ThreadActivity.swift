@@ -5,6 +5,13 @@ import SQLite3
 import CryptoKit
 
 enum ThreadRecordScope {
+    static func activityAccount(_ account: String, _ principal: CodexActivityPrincipal) -> String {
+        // User/workspace IDs are case-sensitive, unlike the quota email.
+        let parts = [account.lowercased(), principal.userID, principal.accountID]
+        let bytes = parts.map { "\($0.utf8.count):\($0)" }.joined().utf8
+        return SHA256.hash(data: Data(bytes)).map { String(format: "%02x", $0) }.joined()
+    }
+
     static func key(_ account: String) -> String {
         SHA256.hash(data: Data(account.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().utf8))
             .map { String(format: "%02x", $0) }.joined()
@@ -30,11 +37,27 @@ enum ThreadAttentionKind: Hashable {
     case answer
     case mcp
     case appApproval
+
+    var isApproval: Bool { self == .approval || self == .appApproval }
 }
 
 struct PendingThreadRequest: Hashable {
-    let identity: String
+    let localID: String
     let kind: ThreadAttentionKind
+    let turnID: String?
+
+    init(identity: String, kind: ThreadAttentionKind, turnID: String? = nil) {
+        localID = identity
+        self.kind = kind
+        self.turnID = turnID
+    }
+
+    var identity: String { identity(in: turnID) }
+
+    func identity(in turnID: String?) -> String {
+        guard let turnID else { return localID }
+        return "\(turnID.utf8.count):\(turnID):\(localID)"
+    }
 }
 
 struct ThreadTurnState: Equatable {
@@ -42,6 +65,8 @@ struct ThreadTurnState: Equatable {
     let id: String
     var status: String
     let startedAtMs: Double
+
+    var isTerminal: Bool { status == "completed" || status == "failed" || status == "interrupted" }
 
     init(key: String, id: String, status: String, startedAtMs: Double = 0) {
         self.key = key
@@ -93,12 +118,19 @@ struct ThreadActivity: Equatable {
             || normalized == "awaitingapproval"
     }
 
-    var isWaitingForApproval: Bool {
+    var hasApprovalFlag: Bool {
         Self.isApprovalWaitingRuntime(runtime)
             || activeFlags.contains(where: Self.isApprovalWaitingRuntime)
-            || pendingRequests.contains(where: { $0.kind == .approval || $0.kind == .appApproval })
     }
-    var isRunning: Bool { runtime == "active" || isWaitingForApproval || !pendingRequests.isEmpty }
+    var isWaitingForApproval: Bool {
+        hasApprovalFlag || pendingRequests.contains(where: { $0.kind.isApproval })
+    }
+    // The runtime can become idle before the corresponding turn status arrives.
+    var hasUnfinishedIdleTurn: Bool { runtime == "idle" && latestTurn?.isTerminal == false }
+
+    var isRunning: Bool {
+        runtime == "active" || hasUnfinishedIdleTurn || isWaitingForApproval || !pendingRequests.isEmpty
+    }
     var isVisible: Bool { isRunning || (runtime == "idle" && unread) }
     var url: URL? {
         guard UUID(uuidString: id) != nil else { return nil }
@@ -148,6 +180,21 @@ struct CompletionTracker {
         }
     }
 
+    /// Called once a live transition or an ordered history interval proves the outcome.
+    /// The next update flushes all records from the same snapshot together.
+    mutating func recordTerminal(_ activity: ThreadActivity, now: Date) -> ThreadTurnResult? {
+        guard let turn = activity.latestTurn, turn.isTerminal,
+              notifiedTurnIDs[activity.id, default: []].insert(turn.id).inserted else { return nil }
+        savedTurns[activity.id + ":" + turn.id] = TurnRecord(thread: activity.id, turn: turn.id,
+            running: false, notified: true, savedAt: now)
+        needsPersistence = true
+        switch turn.status {
+        case "completed": return ThreadTurnResult(activity: activity, kind: .completed)
+        case "failed": return ThreadTurnResult(activity: activity, kind: .failed)
+        default: return nil // Interrupted turns are recorded without an alert.
+        }
+    }
+
     mutating func update(_ rows: [ThreadActivity], connected: Bool, now: Date = Date(), retainingIDs: Set<String> = []) -> [ThreadTurnResult] {
         guard connected else {
             // Only identified turns can be reconciled safely across a gap.
@@ -169,37 +216,26 @@ struct CompletionTracker {
                     && turn.startedAtMs >= sessionStartedAtMs
                     && turn.startedAtMs <= now.timeIntervalSince1970 * 1000
                     && now.timeIntervalSince1970 * 1000 - turn.startedAtMs <= 120_000
-                    && ["completed", "failed", "interrupted"].contains(turn.status)
+                    && turn.isTerminal
+                let observedTurn = observedRunningTurn || firstObservedRecentTerminalTurn
                 // Runtime and turn patches can arrive separately. An outstanding
                 // request is not completion, even if a terminal turn is present.
                 let terminalResolved = !waitingForInput && (turn.status != "completed" || !activity.isRunning)
-                if (observedRunningTurn || becameIdle || firstObservedRecentTerminalTurn)
-                    && terminalResolved
-                    && !notifiedTurnIDs[activity.id, default: []].contains(turn.id) {
-                    switch turn.status {
-                    case "completed":
-                        results.append(ThreadTurnResult(activity: activity, kind: .completed))
-                        notifiedTurnIDs[activity.id, default: []].insert(turn.id)
-                    case "failed":
-                        results.append(ThreadTurnResult(activity: activity, kind: .failed))
-                        notifiedTurnIDs[activity.id, default: []].insert(turn.id)
-                    case "interrupted":
-                        notifiedTurnIDs[activity.id, default: []].insert(turn.id)
-                    default: break
-                    }
+                if observedTurn, terminalResolved, let result = recordTerminal(activity, now: now) {
+                    results.append(result)
                 }
                 let notified = notifiedTurnIDs[activity.id, default: []].contains(turn.id)
                 // Preserve observed work until the conflicting input/runtime
                 // state clears, so an open (already-read) chat still notifies once.
                 let running = turn.status == "inProgress"
-                    || (!notified && (observedRunningTurn || becameIdle || firstObservedRecentTerminalTurn)
+                    || (!notified && observedTurn
                         && !terminalResolved && ["completed", "failed"].contains(turn.status))
                 if savedTurns[key]?.running != running || savedTurns[key]?.notified != notified {
                     savedTurns[key] = TurnRecord(thread: activity.id, turn: turn.id, running: running,
                                                  notified: notified, savedAt: now)
                     needsPersistence = true
                 }
-            } else if becameIdle {
+            } else if becameIdle, prior?.latestTurn == nil {
                 results.append(ThreadTurnResult(activity: activity, kind: .completed))
             }
             previous[activity.id] = activity
@@ -232,6 +268,7 @@ struct ThreadAttentionEvent {
 /// back to a generic approval notification.
 struct AttentionTracker {
     private struct State {
+        var turnID: String?
         var waitingForApproval = false
         var fallbackDeadline: TimeInterval?
         var unidentifiedFallback = false
@@ -261,23 +298,34 @@ struct AttentionTracker {
         var events: [ThreadAttentionEvent] = []
         for activity in rows {
             var state = previous[activity.id] ?? State()
-            if !activity.pendingRequests.isEmpty {
-                let newRequests = activity.pendingRequests
-                    .filter { !state.notifiedIDs.contains($0.identity) }
-                    .sorted { $0.identity < $1.identity }
-                var matchedFallback = false
-                for request in newRequests {
-                    if state.unidentifiedFallback && !matchedFallback {
-                        matchedFallback = true
-                    } else {
-                        events.append(ThreadAttentionEvent(activity: activity, kind: request.kind, requestIdentity: request.identity))
+            if let turnID = activity.latestTurn?.id, turnID != state.turnID {
+                if state.turnID == nil {
+                    // The first turn metadata may arrive after the request itself.
+                    for request in activity.pendingRequests where state.notifiedIDs.remove(request.localID) != nil {
+                        state.notifiedIDs.insert(request.identity(in: turnID))
                     }
-                    state.notifiedIDs.insert(request.identity)
+                } else {
+                    state = State(notifiedIDs: state.notifiedIDs)
                 }
+                state.turnID = turnID
+            }
+            let currentRequests = activity.pendingRequests.filter {
+                $0.turnID == nil || $0.turnID == state.turnID
+            }
+            for request in currentRequests.sorted(by: { $0.localID < $1.localID }) {
+                let identity = request.identity(in: request.turnID ?? state.turnID)
+                guard state.notifiedIDs.insert(identity).inserted else { continue }
+                if request.kind.isApproval && state.unidentifiedFallback {
+                    state.unidentifiedFallback = false
+                } else {
+                    events.append(ThreadAttentionEvent(activity: activity, kind: request.kind, requestIdentity: request.identity))
+                }
+            }
+            if currentRequests.contains(where: { $0.kind.isApproval }) {
                 state.unidentifiedFallback = false
                 state.fallbackDeadline = nil
-                state.waitingForApproval = activity.isWaitingForApproval
-            } else if activity.isWaitingForApproval {
+                state.waitingForApproval = true
+            } else if activity.hasApprovalFlag {
                 if !state.waitingForApproval {
                     state.fallbackDeadline = now + 0.5
                 }
@@ -332,10 +380,18 @@ struct ThreadActivityReadReceipts {
         if let data = try? JSONEncoder().encode(receipts) { defaults?.set(data, forKey: storageKey) }
     }
 
+    private func followsReceipt(_ activity: ThreadActivity, openedAt: Double) -> Bool {
+        // SQL may give consecutive turns the same second. The receipt names
+        // just one turn; older timestamps still reject delayed snapshots.
+        if activity.updatedAt == openedAt, let readTurn = openedTurns[activity.id],
+           let turn = activity.latestTurn { return turn.id != readTurn }
+        return activity.updatedAt > openedAt
+    }
+
     mutating func markCompleted(_ activity: ThreadActivity) {
         if let turn = activity.latestTurn?.id, openedTurns[activity.id] == turn { return }
         // A delayed completion must not undo an explicit acknowledgement.
-        guard activity.updatedAt > (opened[activity.id] ?? -.infinity) else { return }
+        if let openedAt = opened[activity.id], !followsReceipt(activity, openedAt: openedAt) { return }
         var completed = activity
         completed.runtime = "idle"
         completed.activeFlags = []
@@ -345,7 +401,7 @@ struct ThreadActivityReadReceipts {
     }
 
     mutating func acknowledge(_ activity: ThreadActivity) {
-        guard activity.stateConfirmed, !activity.isRunning else { return }
+        guard activity.stateConfirmed, activity.runtime == "idle", !activity.isRunning else { return }
         pendingCompletions.removeValue(forKey: activity.id)
         opened[activity.id] = activity.updatedAt
         openedTurns[activity.id] = activity.latestTurn?.id
@@ -374,7 +430,8 @@ struct ThreadActivityReadReceipts {
         for row in rows {
             if !row.stateConfirmed { pendingCompletions.removeValue(forKey: row.id) }
             let sameReadTurn = row.latestTurn.map { openedTurns[row.id] == $0.id } ?? false
-            if !sameReadTurn && (row.isRunning || row.updatedAt > (opened[row.id] ?? .infinity)) {
+            let followsRead = opened[row.id].map { followsReceipt(row, openedAt: $0) } ?? false
+            if !sameReadTurn && (row.isRunning || followsRead) {
                 opened.removeValue(forKey: row.id)
                 openedTurns.removeValue(forKey: row.id)
                 if receipts.removeValue(forKey: row.id) != nil { persist() }
@@ -415,6 +472,9 @@ final class ThreadActivityMonitor {
     private var clientID = ""
     private var pending = Data()
     private var snapshotRequests: [String: Date] = [:]
+    private static let turnProbeInterval: TimeInterval = 10
+    private var turnProbes: [String: (turnID: String, due: TimeInterval)] = [:]
+    private var recoveredTurns: [String: CodexHistoryActivity.TerminalTurn] = [:]
     private var candidateDatabase: OpaquePointer?
     private var candidateDatabaseIdentity: String?
     private var discardedFrameBytesRemaining = 0
@@ -429,6 +489,8 @@ final class ThreadActivityMonitor {
     private var usingHistoryFallback = false
     private lazy var historyChanges = CodexHistoryChangeWatcher(home: Self.codexHome)
     private var historyRollout = CodexRolloutActivity()
+    private var resumeRollout = CodexRolloutActivity()
+    private var resumedIDs: Set<String> = []
     private var completionTracker = CompletionTracker()
     private let accountLock = NSLock()
     private var requestedAccount: String?
@@ -440,26 +502,66 @@ final class ThreadActivityMonitor {
     private var lastRequestedPrincipal: CodexActivityPrincipal?
     private var requestedIdentityGeneration: UInt64 = 0
     private var activeIdentityGeneration: UInt64 = 0
+    private var requestedLegacyNotBefore: Date?
     private var legacyHistoryNotBefore: Date?
+    private typealias AccountEvent = (ThreadActivityMonitor) -> Void
+    // Two normal quota polls cover a brief account/read gap. A long outage
+    // must not accumulate closures or replay old banners when it ends.
+    private static let deferredLifetime: TimeInterval = 120
+    private static let maximumDeferredBatches = 128
+    private let eventClock: () -> Date
+    private var deferredEvents: [(expires: Date, deliver: AccountEvent)] = []
     private var awaitingSince: [String: Date] = [:]
     func selectAccount(_ account: String?, principal: CodexActivityPrincipal? = nil) {
         accountLock.lock()
         if requestedAccount != account || requestedPrincipal != principal { requestedGeneration &+= 1 }
         // Missing optional metadata suspends history reads, but is not a new
         // identity. Remember real switches even if A -> B -> A occurs between polls.
-        if requestedAccount != account {
-            requestedIdentityGeneration &+= 1
-            lastRequestedPrincipal = principal
-        } else if let principal {
-            if let lastRequestedPrincipal, principal != lastRequestedPrincipal {
-                requestedIdentityGeneration &+= 1
+        let emailChanged = requestedAccount != account
+        if emailChanged || (principal != nil && principal != lastRequestedPrincipal) {
+            if requestedAccount != nil && (emailChanged || lastRequestedPrincipal != nil) {
+                requestedLegacyNotBefore = Date()
             }
+            requestedIdentityGeneration &+= 1
+            deferredEvents.removeAll()
             lastRequestedPrincipal = principal
         }
         requestedAccount = account
         requestedPrincipal = principal
+        let now = eventClock()
+        deferredEvents.removeAll { $0.expires <= now }
+        let ready = principal == nil ? [] : deferredEvents
+        if !ready.isEmpty { deferredEvents.removeAll() }
         accountLock.unlock()
+        // Selection and callbacks both run on the main thread, after the UI has
+        // selected its receipt store. Resume only events from this identity.
+        for event in ready { event.deliver(self) }
     }
+
+    private func deliverAccountEvent(_ event: @escaping AccountEvent) {
+        let identity = activeIdentityGeneration
+        let generation = activeGeneration
+        let expires = eventClock().addingTimeInterval(Self.deferredLifetime)
+        RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) { [weak self] in
+            guard let self else { return }
+            self.accountLock.lock()
+            let current = identity == self.requestedIdentityGeneration
+            let suspended = self.requestedAccount != nil && self.requestedPrincipal == nil
+            let now = self.eventClock()
+            let fresh = self.requestedGeneration == generation || expires > now
+            // A legacy account that has never supplied a principal has no
+            // verified identity to which a withheld callback could return.
+            if current && suspended && self.lastRequestedPrincipal != nil && expires > now {
+                self.deferredEvents.removeAll { $0.expires <= now }
+                if self.deferredEvents.count == Self.maximumDeferredBatches { self.deferredEvents.removeFirst() }
+                self.deferredEvents.append((expires, event))
+            }
+            self.accountLock.unlock()
+            if current && !suspended && fresh { event(self) }
+        }
+        CFRunLoopWakeUp(CFRunLoopGetMain())
+    }
+
     private func accountIsCurrent(_ account: String?, generation: UInt64) -> Bool {
         accountLock.lock()
         defer { accountLock.unlock() }
@@ -471,19 +573,30 @@ final class ThreadActivityMonitor {
         let account = requestedAccount
         let principal = requestedPrincipal
         let generation = requestedGeneration
+        let recordPrincipal = lastRequestedPrincipal
         let identityGeneration = requestedIdentityGeneration
+        let boundary = requestedLegacyNotBefore
         accountLock.unlock()
         guard generation != activeGeneration else { return }
         let identityChanged = identityGeneration != activeIdentityGeneration
-        if identityChanged && activeAccount != nil { legacyHistoryNotBefore = Date() }
+        legacyHistoryNotBefore = boundary
         activeAccount = account
         activePrincipal = principal
         activeGeneration = generation
         activeIdentityGeneration = identityGeneration
         hasPublished = false
         guard identityChanged else { return }
+        turnProbes.removeAll()
+        recoveredTurns.removeAll()
         historyRollout = CodexRolloutActivity()
-        completionTracker = account.map { CompletionTracker(defaults: .standard, account: $0) } ?? CompletionTracker()
+        resumeRollout = CodexRolloutActivity()
+        resumedIDs.removeAll()
+        if let account, let recordPrincipal {
+            let scope = ThreadRecordScope.activityAccount(account, recordPrincipal)
+            completionTracker = CompletionTracker(defaults: .standard, account: scope)
+        } else {
+            completionTracker = CompletionTracker()
+        }
         attentionTracker = AttentionTracker()
         activities.removeAll()
         lastPublished.removeAll()
@@ -509,7 +622,10 @@ final class ThreadActivityMonitor {
     var onRead: ((ThreadActivity) -> Void)?
     var onCompatibilityChanged: ((Bool) -> Void)?
 
-    init(onUpdate: @escaping ([ThreadActivity], Bool) -> Void) { self.onUpdate = onUpdate }
+    init(eventClock: @escaping () -> Date = Date.init, onUpdate: @escaping ([ThreadActivity], Bool) -> Void) {
+        self.eventClock = eventClock
+        self.onUpdate = onUpdate
+    }
 
     // Keep slots for unrecognized and completed requests as well so an IPC
     // index remains meaningful. Never retain arguments or question bodies.
@@ -520,16 +636,16 @@ final class ThreadActivityMonitor {
     }
     private static let maximumRequestSlots = 256
 
-    private static func requestSlot(_ object: [String: Any]) -> IPCRequestSlot {
-        let request = projectedRequest(object)
+    private static func requestSlot(_ object: [String: Any], turnID: String?) -> IPCRequestSlot {
+        let request = projectedRequest(object, turnID: turnID)
         return IPCRequestSlot(request: request, completed: object["completed"] as? Bool == true)
     }
 
-    static func pendingRequests(in requests: [[String: Any]]) -> Set<PendingThreadRequest> {
-        Set(requests.lazy.map(requestSlot).compactMap(\.pending))
+    static func pendingRequests(in requests: [[String: Any]], turnID: String? = nil) -> Set<PendingThreadRequest> {
+        Set(requests.lazy.map { requestSlot($0, turnID: turnID) }.compactMap(\.pending))
     }
 
-    private static func projectedRequest(_ request: [String: Any]) -> PendingThreadRequest? {
+    private static func projectedRequest(_ request: [String: Any], turnID: String?) -> PendingThreadRequest? {
         guard let method = request["method"] as? String, let id = request["id"] else { return nil }
         let kind: ThreadAttentionKind
         switch method {
@@ -540,10 +656,10 @@ final class ThreadActivityMonitor {
             kind = isAppApproval(request) ? .appApproval : .answer
         default: return nil
         }
-        return PendingThreadRequest(identity: "\(method):\(id)", kind: kind)
+        return PendingThreadRequest(identity: "\(method):\(id)", kind: kind, turnID: turnID)
     }
 
-    private static func applyRequestPatch(_ patch: [String: Any], path: [Any],
+    private static func applyRequestPatch(_ patch: [String: Any], path: [Any], turnID: String?,
                                           to slots: inout [IPCRequestSlot]) -> Bool {
         let operation = (patch["op"] as? String ?? patch["type"] as? String ?? "replace").lowercased()
         let index = path[1] as? Int ?? (path[1] as? String).flatMap { $0 == "-" && operation == "add" ? slots.count : Int($0) }
@@ -553,11 +669,11 @@ final class ThreadActivityMonitor {
             guard let value = patch["value"] as? [String: Any],
                   value["id"] is String || value["id"] is NSNumber, value["method"] is String else { return false }
             if operation == "add", index <= slots.count, slots.count < maximumRequestSlots {
-                slots.insert(requestSlot(value), at: index)
+                slots.insert(requestSlot(value, turnID: turnID), at: index)
                 return true
             }
             if operation == "replace", slots.indices.contains(index) {
-                slots[index] = requestSlot(value)
+                slots[index] = requestSlot(value, turnID: turnID)
                 return true
             }
         } else if path.count == 3, path[2] as? String == "completed", slots.indices.contains(index) {
@@ -670,11 +786,21 @@ final class ThreadActivityMonitor {
                 var bytes = [UInt8](repeating: 0, count: 65536)
                 while true {
                     try autoreleasepool {
+                    let subscriptions = followed
+                    let generation = activeGeneration
                     synchronizeAccount()
+                    if generation != activeGeneration {
+                        for id in subscriptions { try follow(id, enabled: false) }
+                        followed.removeAll()
+                        awaitingSnapshots.formUnion(activities.keys)
+                        snapshotRequests.removeAll()
+                        refreshAt = .distantPast
+                    }
                     if clientID.isEmpty && Date() >= initializationDeadline { throw ActivityError.connection }
                     if !clientID.isEmpty && Date() >= refreshAt {
                         try refreshCandidates()
-                        publish(connected: true)
+                        refreshConnectedActivity(state: candidateDatabase, home: Self.codexHome,
+                                                 desktopLaunchedAt: Self.desktopLaunchDate)
                         refreshAt = Date().addingTimeInterval(5)
                     }
                     var descriptor = pollfd(fd: socketFD, events: Int16(POLLIN), revents: 0)
@@ -740,6 +866,8 @@ final class ThreadActivityMonitor {
                 requestSlots.removeAll()
                 pendingReadActivities.removeAll()
                 snapshotRequests.removeAll()
+                turnProbes.removeAll()
+                recoveredTurns.removeAll()
                 if runHistoryFallback() { continue }
                 usingHistoryFallback = false
                 publish(connected: false)
@@ -775,10 +903,7 @@ final class ThreadActivityMonitor {
         synchronizeAccount()
         let account = activeAccount
         let generation = activeGeneration
-        guard account != nil, let principal = activePrincipal,
-              let desktop = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex")
-                .first(where: { !$0.isTerminated }),
-              let launched = desktop.launchDate else { return false }
+        guard account != nil, let principal = activePrincipal, let launched = Self.desktopLaunchDate else { return false }
         do {
             let snapshot = try CodexHistoryActivity.read(home: Self.codexHome,
                 desktopLaunchedAt: launched, principal: principal, retainingIDs: Set(activities.keys),
@@ -794,17 +919,51 @@ final class ThreadActivityMonitor {
         } catch { return false }
     }
 
-    private func applyHistorySnapshot(_ snapshot: CodexHistoryActivity.Snapshot) {
-        // A completed turn may be followed by a new turn between polls. Resolve
-        // the previously observed turn before replacing it with the latest one.
-        if !snapshot.previousTurns.isEmpty {
-            var intermediate = activities
-            for row in snapshot.previousTurns { intermediate[row.id] = row }
-            applyHistorySnapshot(CodexHistoryActivity.Snapshot(activities: Array(intermediate.values),
-                readIDs: snapshot.previousReadIDs, archivedIDs: []))
+    private static var desktopLaunchDate: Date? {
+        NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex")
+            .first(where: { !$0.isTerminated })?.launchDate
+    }
+
+    func refreshConnectedActivity(state: OpaquePointer?, home: URL, desktopLaunchedAt: @autoclosure () -> Date?,
+                                  now: Date = Date()) {
+        // Finish the same poll with owned IPC turn recovery and a single menu update.
+        defer { refreshConnectedTurns(home: home) }
+        guard let state, let account = activeAccount, let principal = activePrincipal else { return }
+        let generation = activeGeneration
+        let recent = (try? CodexHistoryActivity.recentResumeIDs(in: state, principal: principal, now: now)) ?? []
+        let previous = resumedIDs.subtracting(followed)
+        resumedIDs = previous
+        guard !recent.isEmpty || !previous.isEmpty || !resumeRollout.deferredHistoryIDs.isEmpty else { return }
+        // A verified running or unread turn can outlive the discovery window.
+        // Keep the active turns first and bound both retention and deferred I/O.
+        let retained = Set(previous.compactMap { activities[$0] }.filter(\.isVisible).sorted {
+            if $0.isRunning != $1.isRunning { return $0.isRunning }
+            if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+            return $0.id < $1.id
+        }.prefix(16).map(\.id))
+        let ids = recent.union(retained).union(resumeRollout.deferredHistoryIDs.sorted().prefix(8)).subtracting(followed)
+        var snapshot = CodexHistoryActivity.Snapshot(activities: [], readIDs: [], archivedIDs: [])
+        if !ids.isEmpty, let launched = desktopLaunchedAt() {
+            let observed = activities.filter { previous.contains($0.key) }.compactMapValues(\.latestTurn)
+            do {
+                snapshot = try CodexHistoryActivity.read(home: home, desktopLaunchedAt: launched, principal: principal,
+                    retainingIDs: retained, observedTurns: observed, legacyNotBefore: legacyHistoryNotBefore,
+                    resumedCandidates: ids, rollout: resumeRollout, now: now)
+            } catch {
+                // A busy or replaced history DB cannot acknowledge a read or
+                // revoke a verified turn. Retry it without confirming the row.
+                awaitingSnapshots.formUnion(previous)
+                return
+            }
         }
+        guard accountIsCurrent(account, generation: generation) else { return }
+        applyHistorySnapshot(snapshot, replacing: previous)
+    }
+
+    private func applyHistorySnapshot(_ snapshot: CodexHistoryActivity.Snapshot, replacing resumed: Set<String>? = nil) {
         let previous = activities
-        activities = Dictionary(uniqueKeysWithValues: snapshot.activities.map { activity in
+        let previousResumes = resumedIDs
+        let rows = Dictionary(uniqueKeysWithValues: snapshot.activities.map { activity in
             var row = activity
             // A read receipt can lag behind the history transaction. Preserve a
             // locally observed result until that exact turn is acknowledged.
@@ -813,22 +972,69 @@ final class ThreadActivityMonitor {
                prior.isRunning || prior.unread { row.unread = true }
             return (row.id, row)
         })
-        awaitingSnapshots = Set(snapshot.activities.filter { !$0.stateConfirmed }.map(\.id))
+        if let resumed {
+            for id in resumed { activities.removeValue(forKey: id) }
+            activities.merge(rows) { _, verified in verified }
+            awaitingSnapshots.subtract(resumed)
+        } else {
+            activities = rows
+            awaitingSnapshots.removeAll()
+        }
+        resumedIDs = snapshot.resumedIDs
+        if !snapshot.previousTurns.isEmpty {
+            // History returns terminal turns between the observed and latest IDs in order.
+            // Replaying the same final snapshot must not reopen the interval.
+            var advancedThreads: Set<String> = []
+            var reads = snapshot.previousReadTurnIDs
+            var events: [(row: ThreadActivity, outcome: ThreadTurnResult.Kind?, read: Bool)] = []
+            let now = Date()
+            func record(_ row: ThreadActivity, read: Bool) {
+                let outcome = completionTracker.recordTerminal(row, now: now)?.kind
+                if outcome != nil || read { events.append((row, outcome, read)) }
+            }
+            for row in snapshot.previousTurns {
+                guard row.stateConfirmed, !row.isRunning, let turn = row.latestTurn, turn.isTerminal,
+                      let prior = previous[row.id]?.latestTurn, let latest = activities[row.id]?.latestTurn,
+                      prior.id != latest.id, turn.id != latest.id else { continue }
+                advancedThreads.insert(row.id)
+                let read = reads[row.id] == turn.id
+                if read { reads.removeValue(forKey: row.id) }
+                record(row, read: read)
+            }
+            // The final turn may also have finished between the two polls. Its read
+            // receipt is handled below with the final snapshot's own readIDs.
+            for row in snapshot.activities where advancedThreads.contains(row.id) && row.stateConfirmed && !row.isRunning {
+                record(row, read: false)
+            }
+            if !events.isEmpty {
+                deliverAccountEvent { monitor in
+                    for event in events {
+                        switch event.outcome {
+                        case .completed: monitor.onCompletion?(event.row)
+                        case .failed: monitor.onFailure?(event.row)
+                        case nil: break
+                        }
+                        if event.read { monitor.onRead?(event.row) }
+                    }
+                }
+            }
+        }
+        awaitingSnapshots.formUnion(snapshot.activities.filter { !$0.stateConfirmed }.map(\.id))
         for row in snapshot.activities where snapshot.readIDs.contains(row.id) {
             let prior = previous[row.id]
             if prior?.latestTurn?.id != row.latestTurn?.id || prior?.isRunning == true || prior?.unread != false {
                 pendingReadActivities[row.id] = row
             }
         }
-        let account = activeAccount
-        let generation = activeGeneration
-        if !snapshot.archivedIDs.isEmpty {
-            RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) {
-                guard self.accountIsCurrent(account, generation: generation) else { return }
-                for id in snapshot.archivedIDs { self.onArchive?(id) }
+        // Forget pinned titles too when a later turn no longer verifies.
+        let withdrawn = previousResumes.filter { previous[$0]?.isVisible == true && rows[$0] == nil }
+        let ids = snapshot.archivedIDs.union(withdrawn)
+        if !ids.isEmpty {
+            deliverAccountEvent { monitor in
+                for id in ids { monitor.onArchive?(id) }
             }
         }
-        publish(connected: true)
+        if resumed == nil { publish(connected: true) }
     }
 
     func testHookHistorySnapshot(_ snapshot: CodexHistoryActivity.Snapshot) {
@@ -908,6 +1114,7 @@ final class ThreadActivityMonitor {
     }
 
     private func refreshCandidates() throws {
+        guard activeAccount != nil, let principal = activePrincipal else { return }
         let path = Self.codexHome.appendingPathComponent("state_5.sqlite").path
         let attributes = try FileManager.default.attributesOfItem(atPath: path)
         guard let inode = attributes[.systemFileNumber] as? NSNumber,
@@ -929,16 +1136,24 @@ final class ThreadActivityMonitor {
         }
         let database = candidateDatabase
         var statement: OpaquePointer?
-        let sql = "SELECT id FROM threads WHERE archived = 0 ORDER BY recency_at_ms DESC LIMIT 100"
+        // IPC has no principal or proof of a resumed user turn. Subscribe only
+        // to exact owners; the history reader separately verifies old chats.
+        let owner = "creator_user_id = ?1 AND creator_account_id = ?2"
+        func bindOwner(_ statement: OpaquePointer?) {
+            let copy = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            sqlite3_bind_text(statement, 1, principal.userID, -1, copy)
+            sqlite3_bind_text(statement, 2, principal.accountID, -1, copy)
+        }
+        let sql = "SELECT id FROM threads WHERE archived = 0 AND \(owner) ORDER BY recency_at_ms DESC LIMIT 100"
         guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else { throw ActivityError.protocolMismatch }
         defer { sqlite3_finalize(statement) }
-        var candidates = Set(activities.values.filter(\.isVisible).map(\.id))
-        var recentIDs = Set<String>()
+        bindOwner(statement)
+        var candidates = Set<String>()
         var step = sqlite3_step(statement)
         while step == SQLITE_ROW {
             if let value = sqlite3_column_text(statement, 0) {
                 let id = String(cString: value)
-                if UUID(uuidString: id) != nil { candidates.insert(id); recentIDs.insert(id) }
+                if UUID(uuidString: id) != nil { candidates.insert(id) }
             }
             step = sqlite3_step(statement)
         }
@@ -946,24 +1161,30 @@ final class ThreadActivityMonitor {
         // The top-100 query cannot prove that an older row was archived.
         // Resolve each retained row by ID before removing it.
         var retained: OpaquePointer?
-        guard sqlite3_prepare_v2(database, "SELECT archived FROM threads WHERE id = ?", -1, &retained, nil) == SQLITE_OK else {
+        guard sqlite3_prepare_v2(database, "SELECT archived, (\(owner)) FROM threads WHERE id = ?3", -1, &retained, nil) == SQLITE_OK else {
             throw ActivityError.protocolMismatch
         }
         defer { sqlite3_finalize(retained) }
-        for id in activities.keys.filter({ !recentIDs.contains($0) }) {
+        bindOwner(retained)
+        for id in activities.keys.filter({ !candidates.contains($0) && !resumedIDs.contains($0) }) {
             sqlite3_reset(retained)
-            sqlite3_clear_bindings(retained)
             let outcome = id.withCString { pointer -> Int32 in
-                sqlite3_bind_text(retained, 1, pointer, -1, nil)
+                sqlite3_bind_text(retained, 3, pointer, -1, nil)
                 return sqlite3_step(retained)
             }
             guard outcome == SQLITE_ROW || outcome == SQLITE_DONE else { throw ActivityError.connection }
             if outcome == SQLITE_DONE || sqlite3_column_int(retained, 0) != 0 {
-                candidates.remove(id)
                 activities.removeValue(forKey: id)
                 awaitingSnapshots.remove(id)
-                RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) { self.onArchive?(id) }
-                CFRunLoopWakeUp(CFRunLoopGetMain())
+                deliverAccountEvent { $0.onArchive?(id) }
+            } else if sqlite3_column_int(retained, 1) == 0 {
+                // History can verify a cross-account resume; an IPC broadcast cannot.
+                // Retire stale IPC state if the DB now identifies another owner.
+                if followed.contains(id) || owners[id] != nil { deliverAccountEvent { $0.onArchive?(id) } }
+                activities.removeValue(forKey: id)
+                awaitingSnapshots.remove(id)
+            } else if activities[id]?.isVisible == true {
+                candidates.insert(id)
             }
         }
         for id in followed.subtracting(candidates) {
@@ -983,9 +1204,10 @@ final class ThreadActivityMonitor {
         let recoveryDue = now.timeIntervalSince(lastReadRefresh) >= 30
         // Completed unread rows use the existing five-second refresh. Unknown
         // states retain the slower recovery cadence to avoid repeated retries.
-        for id in candidates.intersection(followed) where ThreadRecoveryPolicy.shouldRefreshReadState(
-            runtime: activities[id]?.runtime, unread: activities[id]?.unread,
-            awaitingSnapshot: awaitingSnapshots.contains(id), recoveryDue: recoveryDue) {
+        for id in candidates.intersection(followed) {
+            let row = activities[id].map(reportedActivity)
+            guard ThreadRecoveryPolicy.shouldRefreshReadState(runtime: row?.runtime, unread: row?.unread,
+                awaitingSnapshot: awaitingSnapshots.contains(id), recoveryDue: recoveryDue) else { continue }
             // Do not request another full history while one is outstanding.
             // Read broadcasts still apply immediately; a lost response retries.
             try requestSnapshot(id, now: now)
@@ -999,6 +1221,66 @@ final class ThreadActivityMonitor {
             snapshotRequests[id] = now
         }
         followed = candidates
+    }
+
+    private func observeStreamTurn(_ row: ThreadActivity, revisionChanged: Bool) {
+        let id = row.id
+        guard let turn = row.latestTurn, !turn.id.isEmpty,
+              row.pendingRequests.isEmpty, !row.isWaitingForApproval,
+              row.runtime == "active" || row.runtime == "idle" else {
+            turnProbes[id] = nil
+            recoveredTurns[id] = nil
+            return
+        }
+        if let terminal = recoveredTurns[id], turn.id == terminal.id,
+           turn.status == "inProgress" || (turn.status == terminal.status && row.runtime == "active") {
+            return
+        }
+        recoveredTurns[id] = nil
+        // A completed turn with a still-active runtime can be the preceding
+        // turn of a new task. Require that we saw this exact turn in progress.
+        let unresolved = turn.status == "inProgress" || (turnProbes[id]?.turnID == turn.id
+            && row.runtime == "active" && turn.status == "completed")
+        if !unresolved {
+            turnProbes[id] = nil
+        } else if revisionChanged || turnProbes[id]?.turnID != turn.id {
+            turnProbes[id] = (turn.id, ProcessInfo.processInfo.systemUptime + Self.turnProbeInterval)
+        }
+    }
+
+    // Keep the IPC projection intact: a later revision may start another turn
+    // without repeating the runtime field that was already active on the wire.
+    private func reportedActivity(_ activity: ThreadActivity) -> ThreadActivity {
+        guard let terminal = recoveredTurns[activity.id], activity.latestTurn?.id == terminal.id else {
+            return activity
+        }
+        var row = activity
+        row.runtime = "idle"
+        row.latestTurn?.status = terminal.status
+        if let endedAt = terminal.endedAt { row.updatedAt = max(row.updatedAt, endedAt) }
+        return row
+    }
+
+    func refreshConnectedTurns(home: URL, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        defer { publish(connected: true) }
+        turnProbes = turnProbes.filter { followed.contains($0.key) }
+        recoveredTurns = recoveredTurns.filter { followed.contains($0.key) }
+        guard let account = activeAccount, let principal = activePrincipal else { return }
+        let generation = activeGeneration
+        var due = [String: String]()
+        for (id, probe) in turnProbes where now >= probe.due && !awaitingSnapshots.contains(id) {
+            due[id] = probe.turnID
+        }
+        guard !due.isEmpty, accountIsCurrent(account, generation: generation) else { return }
+        for (id, turnID) in due { turnProbes[id] = (turnID, now + Self.turnProbeInterval) }
+        guard let terminals = try? CodexHistoryActivity.terminalTurns(home: home, principal: principal, observed: due),
+              accountIsCurrent(account, generation: generation) else { return }
+        for (id, terminal) in terminals {
+            recoveredTurns[id] = terminal
+            turnProbes[id] = nil
+            activities[id]?.unread = terminal.status == "completed" && !terminal.wasRead
+            if terminal.wasRead, let row = activities[id] { pendingReadActivities[id] = reportedActivity(row) }
+        }
     }
 
     private func handle(_ message: [String: Any]) throws {
@@ -1035,7 +1317,7 @@ final class ThreadActivityMonitor {
             return
         }
         guard params["hostId"] as? String == "local" else { return }
-        if let change = Self.readStateChange(from: message) {
+        if let change = Self.readStateChange(from: message), followed.contains(change.id) {
             activities[change.id]?.unread = change.unread
             if !change.unread, let activity = activities[change.id] {
                 pendingReadActivities[change.id] = activity
@@ -1043,14 +1325,14 @@ final class ThreadActivityMonitor {
             publish(connected: true)
             return
         }
-        if method == "thread-archived", let id = params["conversationId"] as? String {
+        if method == "thread-archived", let id = params["conversationId"] as? String, followed.contains(id) {
             activities.removeValue(forKey: id)
             awaitingSnapshots.remove(id)
             followed.remove(id)
             owners.removeValue(forKey: id)
             revisions.removeValue(forKey: id)
             requestSlots.removeValue(forKey: id)
-            RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) { self.onArchive?(id) }
+            deliverAccountEvent { $0.onArchive?(id) }
             publish(connected: true)
             return
         }
@@ -1064,18 +1346,27 @@ final class ThreadActivityMonitor {
               let change = params["change"] as? [String: Any],
               let revision = change["revision"] as? Int,
               let owner = message["sourceClientId"] as? String else { return }
+        let revisionChanged = owners[id] != owner || revisions[id] != revision
         if change["type"] as? String == "snapshot",
            let state = change["conversationState"] as? [String: Any],
            let runtime = state["threadRuntimeStatus"] as? [String: Any], let status = runtime["type"] as? String {
             let requests = state["requests"] as? [[String: Any]] ?? []
-            requestSlots[id] = requests.count <= Self.maximumRequestSlots ? requests.map(Self.requestSlot) : nil
-            let activity = ThreadActivity(id: id, title: state["title"] as? String ?? L10n.text("Codex 채팅"),
+            let turn = Self.latestTurn(in: state)
+            requestSlots[id] = requests.count <= Self.maximumRequestSlots
+                ? requests.map { Self.requestSlot($0, turnID: turn?.id) } : nil
+            var activity = ThreadActivity(id: id, title: state["title"] as? String ?? L10n.text("Codex 채팅"),
                 runtime: status,
                 activeFlags: runtime["activeFlags"] as? [String] ?? [],
-                pendingRequests: Self.pendingRequests(in: requests),
-                latestTurn: Self.latestTurn(in: state),
+                pendingRequests: Self.pendingRequests(in: requests, turnID: turn?.id),
+                latestTurn: turn,
                 unread: state["hasUnreadTurn"] as? Bool ?? false,
                 updatedAt: state["updatedAt"] as? Double ?? 0)
+            // A replay of the old running snapshot carries the pre-completion
+            // unread bit. A dedicated read event or a terminal snapshot wins.
+            if let recovered = recoveredTurns[id], recovered.id == activity.latestTurn?.id,
+               activity.latestTurn?.status == "inProgress", let prior = activities[id] {
+                activity.unread = prior.unread
+            }
             activities[id] = activity
             snapshotRequests.removeValue(forKey: id)
             awaitingSnapshots.remove(id)
@@ -1095,24 +1386,29 @@ final class ThreadActivityMonitor {
             }
             var refreshPendingRequests = false
             var explicitlyRead = false
-            for patch in change["patches"] as? [[String: Any]] ?? [] {
+            let patches = change["patches"] as? [[String: Any]] ?? []
+            // Bind newly announced requests to this revision's turn, regardless
+            // of patch order. Untouched slots still belong to their original turn.
+            if var activity = activities[id] {
+                for patch in patches { Self.applyTurnPatch(patch, to: &activity) }
+                activities[id] = activity
+            }
+            let turnID = activities[id]?.latestTurn?.id
+            for patch in patches {
                 guard let path = patch["path"] as? [Any], let key = path.first as? String else { continue }
                 let value = patch["value"]
                 if key == "requests" {
                     if let requests = value as? [[String: Any]], path.count == 1 {
-                        requestSlots[id] = requests.count <= Self.maximumRequestSlots ? requests.map(Self.requestSlot) : nil
-                        activities[id]?.pendingRequests = Self.pendingRequests(in: requests)
+                        requestSlots[id] = requests.count <= Self.maximumRequestSlots
+                            ? requests.map { Self.requestSlot($0, turnID: turnID) } : nil
+                        activities[id]?.pendingRequests = Self.pendingRequests(in: requests, turnID: turnID)
                     } else if !refreshPendingRequests, path.count > 1, var slots = requestSlots[id],
-                              Self.applyRequestPatch(patch, path: path, to: &slots) {
+                              Self.applyRequestPatch(patch, path: path, turnID: turnID, to: &slots) {
                         requestSlots[id] = slots
                         activities[id]?.pendingRequests = Set(slots.compactMap(\.pending))
                     } else {
                         refreshPendingRequests = true
                     }
-                }
-                if key == "turnHistory", var activity = activities[id] {
-                    Self.applyTurnPatch(patch, to: &activity)
-                    activities[id] = activity
                 }
                 if key == "title", path.count == 1, let title = value as? String { activities[id]?.title = title }
                 if key == "hasUnreadTurn", path.count == 1 {
@@ -1183,7 +1479,10 @@ final class ThreadActivityMonitor {
                 publish(connected: true)
                 return
             }
+        } else {
+            return
         }
+        if let row = activities[id] { observeStreamTurn(row, revisionChanged: revisionChanged) }
         publish(connected: true)
     }
 
@@ -1196,45 +1495,49 @@ final class ThreadActivityMonitor {
     private func publish(connected: Bool) {
         let account = activeAccount
         let generation = activeGeneration
-        guard accountIsCurrent(account, generation: generation) else { return }
+        // A snapshot already attributed to this identity may finish as its
+        // metadata goes missing. Preserve its events; rows still require the
+        // exact revision when they reach the menu.
+        accountLock.lock()
+        let sameIdentity = activeIdentityGeneration == requestedIdentityGeneration
+        accountLock.unlock()
+        guard sameIdentity else { return }
+        let connected = connected && (activeAccount == nil || activePrincipal != nil)
         let now = Date()
         awaitingSince = awaitingSince.filter { awaitingSnapshots.contains($0.key) }
         for id in awaitingSnapshots where awaitingSince[id] == nil { awaitingSince[id] = now }
         if connected {
             RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) { self.onCompatibilityChanged?(false) }
         }
-        let confirmed = activities.values.filter { !awaitingSnapshots.contains($0.id) }
+        let reported = recoveredTurns.isEmpty ? activities : activities.mapValues(reportedActivity)
+        let confirmed = reported.values.filter { !awaitingSnapshots.contains($0.id) }
         let results = completionTracker.update(confirmed, connected: connected, retainingIDs: awaitingSnapshots)
         if !results.isEmpty {
-            RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) {
-                guard self.accountIsCurrent(account, generation: generation) else { return }
+            deliverAccountEvent { monitor in
                 for result in results {
                     switch result.kind {
-                    case .completed: self.onCompletion?(result.activity)
-                    case .failed: self.onFailure?(result.activity)
+                    case .completed: monitor.onCompletion?(result.activity)
+                    case .failed: monitor.onFailure?(result.activity)
                     }
                 }
             }
-            CFRunLoopWakeUp(CFRunLoopGetMain())
         }
         let attentionEvents = attentionTracker.update(confirmed, connected: connected)
         if !attentionEvents.isEmpty {
-            RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) {
-                guard self.accountIsCurrent(account, generation: generation) else { return }
-                for event in attentionEvents { self.onAttention?(event) }
+            deliverAccountEvent { monitor in
+                for event in attentionEvents { monitor.onAttention?(event) }
             }
-            CFRunLoopWakeUp(CFRunLoopGetMain())
         }
-        let readActivities = Array(pendingReadActivities.values)
+        let readActivities = pendingReadActivities.values.map(reportedActivity).filter {
+            !awaitingSnapshots.contains($0.id) && $0.stateConfirmed && !$0.hasUnfinishedIdleTurn
+        }
         pendingReadActivities.removeAll()
         if !readActivities.isEmpty {
-            RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) {
-                guard self.accountIsCurrent(account, generation: generation) else { return }
-                for activity in readActivities { self.onRead?(activity) }
+            deliverAccountEvent { monitor in
+                for activity in readActivities { monitor.onRead?(activity) }
             }
-            CFRunLoopWakeUp(CFRunLoopGetMain())
         }
-        let rows = activities.values.filter {
+        let rows = reported.values.filter {
             $0.isVisible && (usingHistoryFallback || ThreadRecoveryPolicy.shouldRetain(waitingSince: awaitingSince[$0.id], now: now))
         }.map { activity -> ThreadActivity in
             var row = activity

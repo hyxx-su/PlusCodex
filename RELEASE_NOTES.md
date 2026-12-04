@@ -1,3 +1,42 @@
+# PlusCodex v1.2.6
+
+Codex의 진행 중인 작업과 완료·승인 알림을 더 정확하게 표시하고, 작업 상태를 확인할 때 쓰는 CPU와 메모리를 줄였습니다.
+
+PlusCodex의 **v1.0.0~v1.9.9는 베타 버전**입니다. 기존 앱에서 업데이트할 수 있도록 GitHub Latest로 제공합니다.
+
+## 주요 변경사항
+
+- 이전 계정에서 만든 채팅을 현재 계정으로 재개했을 때 진행 중인 작업이 빠지는 문제를 수정했습니다. 긴 작업 기록을 확인하는 중에도 새로운 완료 상태를 먼저 반영합니다.
+- 같은 채팅에서 연이어 끝난 작업의 완료 알림 누락과 이미 끝난 작업의 중복 알림을 수정했습니다. 읽음 상태도 해당 작업에만 적용합니다.
+- 일반 질문과 승인 요청이 겹쳐도 승인을 표시합니다. 같은 계정에서 재실행하면 미읽음 알림을 보존하고, 계정을 바꾸면 이전 계정의 알림을 정리합니다.
+- 긴 채팅의 작업 상태를 확인하는 테스트에서 CPU 시간은 약 94%, 최대 메모리는 약 60% 줄었습니다. 주기적으로 작업 상태를 확인하는 CPU 시간도 약 62% 줄었습니다.
+
+성능 수치는 작업 기록 판독기를 개선하기 전과 후에 같은 데이터로 7회 측정한 중앙값입니다.
+
+## 설치 및 업데이트
+
+- 기존 앱은 PlusCodex의 업데이트 안내를 이용하세요.
+- 수동 설치는 [PlusCodex-1.2.6.dmg](https://github.com/hyxx-su/PlusCodex/releases/download/v1.2.6/PlusCodex-1.2.6.dmg)를 이용하세요.
+- Apple Silicon Mac과 macOS 14 이상을 지원합니다.
+
+## 알려진 제한 사항
+
+- 작업 상태 복구는 로컬에 기록된 Codex 데스크톱 작업을 대상으로 합니다. 승인·입력 대기의 세부 상태는 실시간 연결이 필요합니다.
+- 이전 버전이 이메일만으로 저장한 읽음 표시는 워크스페이스를 식별할 수 없어 이관하지 않습니다.
+- 이 배포본은 Apple Development 서명을 사용하며, Developer ID 서명과 Apple 공증은 적용되지 않았습니다.
+
+## English
+
+- Detect active work when the current account resumes a chat created under an older account. New completions take priority while long task histories are being read.
+- Handle consecutive completions in the same chat and apply read receipts to the corresponding turn. Stale completions no longer trigger a second notification.
+- Show approval requests alongside ordinary questions. Preserve unread notifications when reopening the same workspace and clear old notifications after switching accounts.
+- In task-reader benchmarks, checking a long chat used about 94% less CPU time and 60% less peak memory. Periodic history checks used about 62% less CPU time.
+- Performance figures are medians from seven runs of the same task-reader benchmark before and after optimization.
+- Recovery covers locally recorded Codex desktop tasks. Detailed approval requests require the live connection. Older email-only read receipts cannot be assigned to a workspace.
+- Requires Apple Silicon and macOS 14 or later. Apple Development signed, without Developer ID signing or Apple notarization.
+
+---
+
 # PlusCodex v1.2.5
 
 Codex 작업 상태가 멈춰 보이는 경우를 줄이고, 완료와 읽음 상태의 반영을 앞당겼습니다. 전체 화면에서 연 설정 창과 선택 목록이 같은 데스크탑에서 동작하도록 수정했습니다.

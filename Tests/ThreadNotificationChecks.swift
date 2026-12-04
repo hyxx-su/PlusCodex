@@ -96,9 +96,154 @@ import UserNotifications
         var completed = raw
         completed["completed"] = true
         precondition(ThreadActivityMonitor.pendingRequests(in: [completed]).isEmpty)
+        checkCodexBannerSessions()
+        try checkExplicitLogout()
+        checkCodexSubmissionGeneration(defaults: defaults)
         checkReadCleanup()
         checkImmediateReadCleanup()
         print("PASS: inherited task defaults, explicit ON/OFF persistence, new-turn isolation, legacy mutes, retry scopes, missing-turn guards")
+    }
+
+    private static func checkCodexBannerSessions() {
+        let id = UUID().uuidString, previous = UUID(), login = UUID(), next = UUID()
+        let workspace = ThreadRecordScope.activityAccount("test@example.com", .init(userID: "user", accountID: "A"))
+        let other = ThreadRecordScope.activityAccount("test@example.com", .init(userID: "user", accountID: "B"))
+        func request(_ info: [String: Any], _ prefix: String = "completion") -> UNNotificationRequest {
+            let content = UNMutableNotificationContent()
+            content.userInfo = info
+            return UNNotificationRequest(identifier: "\(prefix)-\(id)-\(UUID().uuidString)", content: content, trigger: nil)
+        }
+        func banner(_ workspace: String, _ session: UUID) -> UNNotificationRequest {
+            request(["threadID": id, "threadProvider": "codex", "codexWorkspace": workspace,
+                     "codexActivitySession": session.uuidString])
+        }
+        let pending = banner(workspace, previous), delivered = banner(workspace, previous)
+        let foreign = banner(other, previous)
+        let legacy = request(["threadID": id], "failure")
+        let oldURL = request(["threadID": id, "threadURL": "codex://threads/\(id)"])
+        let oldSession = request(["threadID": id, "codexActivitySession": previous.uuidString])
+        let unrelated = [request(["updateAvailable": true], "update"), request(["resetAt": 100], "reset"),
+                         request(["threadID": id, "threadURL": "antigravity://conversations/\(id)"], "attention")]
+            + [AIProvider.gemini, .claude, .grok].map {
+                request(["threadID": id, "threadProvider": $0.rawValue, "threadURL": "codex://threads/\(id)"], "attention")
+            }
+        var queries: [([UNNotificationRequest]) -> Void] = []
+        var removed: [String] = []
+        let notifications = AppNotifications(readPendingResets: { $0([]) }, readThreadRequests: { queries.append($0) },
+            removeThreadRequests: { removed += $0 })
+        func drain() { RunLoop.main.run(until: Date().addingTimeInterval(0.03)) }
+        func checkRemoval(_ expected: [UNNotificationRequest]) {
+            drain()
+            precondition(removed.sorted() == expected.map(\.identifier).sorted())
+            removed.removeAll()
+        }
+
+        notifications.start(requestAuthorization: false)
+        let startup = queries.removeFirst()
+        startup([pending, legacy] + unrelated)
+        startup([delivered, oldSession, oldURL])
+        checkRemoval([legacy, oldSession, oldURL])
+        precondition(!notifications.isCurrentSession(delivered))
+        notifications.selectCodexAccount(.workspace(workspace, generation: login, verified: true))
+        let verified = queries.removeFirst()
+        verified([pending, foreign] + unrelated)
+        verified([delivered])
+        checkRemoval([foreign])
+        precondition(notifications.isCurrentSession(delivered) && unrelated.allSatisfy(notifications.isCurrentSession))
+        precondition(notifications.isCurrentSession(request(["codexActivitySession": login.uuidString])))
+
+        notifications.selectCodexAccount(.workspace(workspace, generation: login, verified: false))
+        precondition(queries.isEmpty && !notifications.isCurrentSession(delivered))
+        verified([pending, delivered])
+        checkRemoval([])
+        notifications.selectCodexAccount(.workspace(workspace, generation: login, verified: true))
+        precondition(queries.isEmpty && notifications.isCurrentSession(delivered))
+
+        notifications.selectCodexAccount(.workspace(other, generation: next, verified: true))
+        let switched = queries.removeFirst()
+        let b = banner(other, next)
+        switched([pending, b, foreign] + unrelated)
+        switched([delivered])
+        checkRemoval([pending, delivered])
+        notifications.selectCodexAccount(.signedOut)
+        let logout = queries.removeFirst()
+        logout([b] + unrelated)
+        checkRemoval([b])
+        let newLogin = UUID(), fresh = banner(workspace, newLogin)
+        notifications.selectCodexAccount(.workspace(workspace, generation: newLogin, verified: true))
+        logout([pending, fresh] + unrelated)
+        switched([delivered, fresh])
+        checkRemoval([pending, delivered])
+        precondition(notifications.isCurrentSession(fresh) && !notifications.isCurrentSession(delivered))
+        print("PASS: same-workspace relaunch and renewal preserve pending/delivered banners; logout, workspace changes and legacy cleanup")
+    }
+
+    private static func checkExplicitLogout() throws {
+        let cli = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: cli) }
+        func status(_ message: String, exit: Int) throws -> Bool {
+            let script = """
+            #!/bin/sh
+            [ "$1 $2" = "login status" ] || exit 2
+            echo '\(message)' >&2
+            exit \(exit)
+            """
+            try Data(script.utf8).write(to: cli)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+            return AppDelegate.codexIsSignedOut(binary: cli.path)
+        }
+        let logout = try status("Not logged in", exit: 1)
+        let failure = try status("Could not check credentials", exit: 1)
+        let active = try status("Logged in", exit: 0)
+        precondition(logout && !failure && !active && !AppDelegate.codexIsSignedOut(binary: nil))
+    }
+
+    private static func checkCodexSubmissionGeneration(defaults: UserDefaults) {
+        let settings = NotificationSettings(defaults: defaults)
+        settings.setEnabled(true, for: .completion)
+        var sent: [(UNNotificationRequest, (Error?) -> Void)] = []
+        var removed: [String] = []
+        let notifications = AppNotifications(settings: settings, threadPreferences: ThreadNotificationPreferences(defaults: defaults),
+            readThreadRequests: { _ in }, removeThreadRequests: { removed += $0 },
+            addThreadRequest: { sent.append(($0, $1)) })
+        let generation = UUID()
+        let active = AppNotifications.CodexBannerAccount.workspace("owner", generation: generation, verified: true)
+        let suspended = AppNotifications.CodexBannerAccount.workspace("owner", generation: generation, verified: false)
+        let row = ThreadActivity(id: UUID().uuidString, title: "", runtime: "idle", unread: true, updatedAt: 1)
+        func drain() { RunLoop.main.run(until: Date().addingTimeInterval(0.03)) }
+        notifications.selectCodexAccount(active)
+        notifications.completed(row)
+        notifications.completed(row)
+        precondition(sent.count == 2 && sent[0].0.content.userInfo["codexWorkspace"] as? String == "owner")
+        precondition(sent[0].0.content.userInfo["codexActivitySession"] as? String == generation.uuidString)
+        notifications.selectCodexAccount(suspended)
+        notifications.completed(row)
+        sent[0].1(nil)
+        sent[1].1(NSError(domain: "retry-fixture", code: 1))
+        drain()
+        precondition(sent.count == 2 && removed.isEmpty)
+
+        var oldLoginAdds: [(UNNotificationRequest, (Error?) -> Void)] = []
+        let switched = AppNotifications(settings: settings, threadPreferences: ThreadNotificationPreferences(defaults: defaults),
+            readThreadRequests: { _ in }, removeThreadRequests: { removed += $0 },
+            addThreadRequest: { oldLoginAdds.append(($0, $1)) })
+        switched.selectCodexAccount(active)
+        switched.completed(row)
+        switched.completed(row)
+        oldLoginAdds[0].1(NSError(domain: "retry-fixture", code: 1))
+        drain()
+        switched.selectCodexAccount(.workspace("other", generation: UUID(), verified: true))
+        switched.selectCodexAccount(.workspace("owner", generation: UUID(), verified: true))
+        oldLoginAdds[1].1(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(5.2))
+        precondition(oldLoginAdds.count == 2 && removed == [oldLoginAdds[1].0.identifier])
+        precondition(sent.count == 2, "A due retry waits for verification")
+        notifications.selectCodexAccount(active)
+        precondition(sent.count == 3 && sent[2].0.identifier == sent[1].0.identifier)
+        sent[2].1(nil)
+        drain()
+        precondition(removed == [oldLoginAdds[1].0.identifier])
+        print("PASS: in-flight completion survives renewal, verified retry resumes, A/B/A rejects late submissions and retries")
     }
 
     private static func checkImmediateReadCleanup() {
