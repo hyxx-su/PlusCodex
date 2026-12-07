@@ -21,7 +21,7 @@ struct MenuBuilderChecks {
         assertVisible(intro, duringIntro: false)
         assertContextMenus()
         print("PASS: intro menu shows only the logo panel; dashboard restores all rows")
-        print("PASS: Codex/Claude/Grok/Gemini context menus expose independent settings/hide/quit actions in Korean and English")
+        print("PASS: context menus place the update check below settings and route actions independently in Korean and English")
     }
 
     static func assertContextMenus() {
@@ -58,37 +58,50 @@ struct MenuBuilderChecks {
             localizedArguments["appLanguage"] = language.rawValue
             defaults.setVolatileDomain(localizedArguments, forName: UserDefaults.argumentDomain)
             let fallbackMenu = delegate.testHookFallbackContextMenu
-            precondition(fallbackMenu.items.map(\.title) == [L10n.text("설정") + "…", L10n.text("PlusCodex 종료")],
-                         "The fallback icon must expose settings and quit without a provider-disable action")
-            precondition(fallbackMenu.items.map(\.keyEquivalent) == [",", "q"])
+            let updateTitle = language == .korean ? "업데이트 확인…" : "Check for Updates…"
+            precondition(fallbackMenu.items.map(\.title) == [
+                L10n.text("설정") + "…", updateTitle, L10n.text("PlusCodex 종료")
+            ], "The fallback icon must place the update check below settings")
+            precondition(fallbackMenu.items.map(\.keyEquivalent) == [",", "", "q"])
             precondition(fallbackMenu.items[0].action == NSSelectorFromString("openSettings")
-                && fallbackMenu.items[1].action == NSSelectorFromString("quitApp")
+                && fallbackMenu.items[1].action == NSSelectorFromString("checkForUpdates")
+                && fallbackMenu.items[2].action == NSSelectorFromString("quitApp")
                 && fallbackMenu.items.allSatisfy { $0.target === delegate })
             assertContextMenu(delegate.testHookContextMenu, disableTitle: L10n.text("Codex 끄기"),
                               settingsAction: NSSelectorFromString("openSettings"),
+                              updateAction: NSSelectorFromString("checkForUpdates"),
                               target: delegate, disableAction: NSSelectorFromString("disableCodex"),
                               quitAction: NSSelectorFromString("quitApp"))
             for controller in providers {
-                assertContextMenu(controller.testHookContextMenu,
+                var settingsOpened = false
+                var updateChecks = 0
+                controller.onSettings = { settingsOpened = true }
+                controller.onCheckForUpdates = { updateChecks += 1 }
+                let menu = controller.testHookContextMenu
+                assertContextMenu(menu,
                                   disableTitle: L10n.text("%@ 끄기", controller.provider.name),
                                   settingsAction: NSSelectorFromString("settingsClicked"),
+                                  updateAction: NSSelectorFromString("checkForUpdates"),
                                   target: controller, disableAction: NSSelectorFromString("disable"),
                                   quitAction: NSSelectorFromString("quit"))
-                var settingsOpened = false
-                controller.onSettings = { settingsOpened = true }
-                let settingsItem = controller.testHookContextMenu.items[2]
+                let settingsItem = menu.items[2], updateItem = menu.items[3]
                 precondition(NSApp.sendAction(settingsItem.action!, to: settingsItem.target, from: settingsItem))
-                precondition(settingsOpened, "Provider context menus must invoke the existing settings callback")
+                precondition(settingsOpened && updateChecks == 0)
+                precondition(NSApp.sendAction(updateItem.action!, to: updateItem.target, from: updateItem))
+                precondition(updateChecks == 1, "Provider context menus must invoke the update callback")
             }
             let context = StatusMenuBuilder.makeContextMenu(disableTitle: L10n.text("Codex 끄기"),
                 target: target, settingsAction: #selector(MenuTarget.settings),
+                updateAction: #selector(MenuTarget.checkForUpdates),
                 disableAction: #selector(MenuTarget.disable), quitAction: #selector(MenuTarget.quit))
             assertContextMenu(context, disableTitle: L10n.text("Codex 끄기"),
-                              settingsAction: #selector(MenuTarget.settings), target: target,
+                              settingsAction: #selector(MenuTarget.settings),
+                              updateAction: #selector(MenuTarget.checkForUpdates), target: target,
                               disableAction: #selector(MenuTarget.disable), quitAction: #selector(MenuTarget.quit))
             let previousDisables = target.disables
             let previousQuits = target.quits
             let previousSettings = target.settingsOpens
+            let previousUpdates = target.updateChecks
             precondition(NSApp.sendAction(context.items[2].action!, to: context.items[2].target,
                                           from: context.items[2]))
             precondition(target.settingsOpens == previousSettings + 1 && target.disables == previousDisables
@@ -99,10 +112,16 @@ struct MenuBuilderChecks {
                          "Hiding a provider must not quit PlusCodex")
             precondition(NSApp.sendAction(context.items[3].action!, to: context.items[3].target,
                                           from: context.items[3]))
+            precondition(target.updateChecks == previousUpdates + 1 && target.settingsOpens == previousSettings + 1
+                && target.disables == previousDisables + 1 && target.quits == previousQuits,
+                         "Checking for updates must use its independent action")
+            precondition(NSApp.sendAction(context.items[4].action!, to: context.items[4].target,
+                                          from: context.items[4]))
             precondition(target.disables == previousDisables + 1 && target.quits == previousQuits + 1,
                          "Quit PlusCodex must use its independent quit action")
             let fallback = StatusMenuBuilder.makeContextMenu(target: target,
-                settingsAction: #selector(MenuTarget.settings), quitAction: #selector(MenuTarget.quit))
+                settingsAction: #selector(MenuTarget.settings), updateAction: nil, quitAction: #selector(MenuTarget.quit))
+            precondition(fallback.items.map(\.title) == [L10n.text("설정") + "…", L10n.text("PlusCodex 종료")])
             precondition(NSApp.sendAction(fallback.items[0].action!, to: target, from: fallback.items[0]))
             precondition(NSApp.sendAction(fallback.items[1].action!, to: target, from: fallback.items[1]))
             precondition(target.settingsOpens == previousSettings + 2 && target.quits == previousQuits + 2
@@ -110,11 +129,11 @@ struct MenuBuilderChecks {
         }
     }
 
-    static func assertContextMenu(_ menu: NSMenu, disableTitle: String, settingsAction: Selector, target: NSObject,
-                                  disableAction: Selector, quitAction: Selector) {
-        precondition(menu.items.count == 4 && menu.items[1].isSeparatorItem,
+    static func assertContextMenu(_ menu: NSMenu, disableTitle: String, settingsAction: Selector,
+                                  updateAction: Selector, target: NSObject, disableAction: Selector, quitAction: Selector) {
+        precondition(menu.items.count == 5 && menu.items[1].isSeparatorItem,
                      "Separate provider hiding from quitting the whole app")
-        let settings = menu.items[2], disable = menu.items[0], quit = menu.items[3]
+        let disable = menu.items[0], settings = menu.items[2], update = menu.items[3], quit = menu.items[4]
         precondition(settings.title == (L10n.language == .korean ? "설정…" : "Settings…"))
         if settings.responds(to: NSSelectorFromString("setPreferredImageVisibility:")) {
             precondition((settings.value(forKey: "preferredImageVisibility") as? NSNumber)?.intValue == 2,
@@ -124,6 +143,9 @@ struct MenuBuilderChecks {
         }
         precondition(settings.keyEquivalent == "," && settings.keyEquivalentModifierMask == .command)
         precondition(settings.action == settingsAction && settings.target === target && target.responds(to: settingsAction))
+        precondition(update.title == (L10n.language == .korean ? "업데이트 확인…" : "Check for Updates…"))
+        precondition(update.keyEquivalent.isEmpty && update.action == updateAction
+            && update.target === target && target.responds(to: updateAction))
         precondition(disable.title == disableTitle && disable.keyEquivalent.isEmpty)
         precondition(quit.title == (L10n.language == .korean ? "PlusCodex 종료" : "Quit PlusCodex"))
         precondition(quit.keyEquivalent == "q" && quit.keyEquivalentModifierMask == .command)
@@ -167,7 +189,9 @@ final class MenuTarget: NSObject {
     var disables = 0
     var quits = 0
     var settingsOpens = 0
+    var updateChecks = 0
     @objc func settings() { settingsOpens += 1 }
+    @objc func checkForUpdates() { updateChecks += 1 }
     @objc func disable() { disables += 1 }
     @objc func quit() { quits += 1 }
 }

@@ -4,6 +4,8 @@ import Sparkle
 /// Sparkle owns download, signature verification, installation and restart.
 /// Only the short checking phase is reflected in the menu's existing loader.
 final class AppUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDelegate {
+    static let supportsUpdates = Bundle.main.object(forInfoDictionaryKey: "PlusCodexBeta") as? Bool != true
+
     var onCheckingChanged: ((Bool) -> Void)?
     var onUpdateAvailable: ((String, String) -> Void)?
     var onWillPresentUpdate: (() -> Void)?
@@ -11,20 +13,30 @@ final class AppUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDeleg
     private(set) var isChecking = false
     private var timeout: Timer?
     private var started = false
-    private(set) var notificationOpenPending = false
+    private(set) var userCheckPending = false
+    private var updateAvailability: NSKeyValueObservation?
     private lazy var controller = SPUStandardUpdaterController(
         startingUpdater: false, updaterDelegate: self, userDriverDelegate: self)
 
     func start() {
         // Beta builds stay on the tester's version until a separate beta feed exists.
-        guard Bundle.main.object(forInfoDictionaryKey: "PlusCodexBeta") as? Bool != true else { return }
+        guard Self.supportsUpdates else { return }
         do {
             // SUAllowsAutomaticUpdates=false also overrides old persisted silent-install
             // preferences. Checks remain automatic; installation requires a choice.
             try controller.updater.start()
             started = true
-            if notificationOpenPending {
-                openUpdateFromNotification()
+            // Sparkle may become busy again immediately after finishing a check.
+            // Retry a queued user action when the updater is ready to accept it.
+            updateAvailability = controller.updater.observe(\.canCheckForUpdates, options: [.new]) { [weak self] _, change in
+                guard change.newValue == true else { return }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.userCheckPending else { return }
+                    self.checkForUpdates()
+                }
+            }
+            if userCheckPending {
+                checkForUpdates()
             } else {
                 // Run immediately on launch, independent of Sparkle's periodic schedule.
                 controller.updater.checkForUpdatesInBackground()
@@ -46,15 +58,15 @@ final class AppUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDeleg
         controller.updater.checkForUpdatesInBackground()
     }
 
-    func openUpdateFromNotification() {
-        notificationOpenPending = true
-        // A click may launch the app while Sparkle is still starting or
-        // already downloading its feed. Present once a user check is allowed.
+    func checkForUpdates() {
+        guard Self.supportsUpdates else { return }
+        // A menu or notification click can arrive during a background check.
+        // Present as soon as Sparkle can accept a user-initiated check.
+        userCheckPending = true
         guard started, updateAwaitingChoice || controller.updater.canCheckForUpdates else { return }
-        notificationOpenPending = false
+        userCheckPending = false
         onWillPresentUpdate?()
-        // Sparkle focuses an existing update prompt, or performs a user-initiated
-        // check if the notification was clicked after that session ended.
+        // The interactive check can also find a version skipped in the background.
         DispatchQueue.main.async { [weak self] in
             guard let self, self.started else { return }
             NSApp.activate(ignoringOtherApps: true)
@@ -73,14 +85,14 @@ final class AppUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDeleg
     func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool,
                                                    forUpdate update: SUAppcastItem, state: SPUUserUpdateState) {
         updateAwaitingChoice = true
-        let wasOpenedFromNotification = notificationOpenPending
-        notificationOpenPending = false
-        if !handleShowingUpdate || wasOpenedFromNotification { presentUpdateInFocus() }
+        let focusRequested = userCheckPending
+        userCheckPending = false
+        if !handleShowingUpdate || focusRequested { presentUpdateInFocus() }
     }
 
     private func presentUpdateInFocus() {
         guard updateAwaitingChoice else { return }
-        openUpdateFromNotification()
+        checkForUpdates()
     }
 
     func standardUserDriverDidReceiveUserAttention(forUpdate update: SUAppcastItem) {
@@ -120,9 +132,6 @@ final class AppUpdater: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDeleg
     }
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
         finishChecking()
-        if notificationOpenPending {
-            DispatchQueue.main.async { [weak self] in self?.openUpdateFromNotification() }
-        }
     }
 
     private func finishChecking() {

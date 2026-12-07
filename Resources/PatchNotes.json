@@ -1,5 +1,25 @@
 [
   {
+    "version": "v1.2.7",
+    "publishedAt": "2026-12-07T00:00:00Z",
+    "url": "https://github.com/hyxx-su/PlusCodex/releases/tag/v1.2.7",
+    "body": "# PlusCodex v1.2.7\n\n- 메뉴 막대 아이콘을 우클릭하면 ‘설정…’ 바로 아래에서 ‘업데이트 확인…’을 선택할 수 있습니다.\n- 이전에 건너뛴 버전도 수동으로 다시 확인할 수 있습니다. 자동 확인이 진행 중이면 끝난 뒤 수동 확인을 이어갑니다.\n\n## English\n\n- Choose Check for Updates… below Settings… in the menu bar icon’s context menu.\n- Manual checks can find previously skipped versions. A manual check requested during a background check runs when the updater is ready.",
+    "summary": {
+      "ko": "• 우클릭 메뉴에서 업데이트 확인\n• 건너뛴 버전 다시 확인",
+      "en": "• Check from the menu bar\n• Revisit skipped updates"
+    },
+    "highlights": {
+      "ko": [
+        "메뉴 막대 아이콘을 우클릭하면 ‘설정…’ 바로 아래에서 ‘업데이트 확인…’을 선택할 수 있습니다.",
+        "이전에 건너뛴 버전도 수동으로 다시 확인할 수 있습니다. 자동 확인이 진행 중이면 끝난 뒤 수동 확인을 이어갑니다."
+      ],
+      "en": [
+        "Choose Check for Updates… below Settings… in the menu bar icon’s context menu.",
+        "Manual checks can find previously skipped versions. A manual check requested during a background check runs when the updater is ready."
+      ]
+    }
+  },
+  {
     "version": "v1.2.6",
     "publishedAt": "2026-12-04T00:00:00Z",
     "url": "https://github.com/hyxx-su/PlusCodex/releases/tag/v1.2.6",

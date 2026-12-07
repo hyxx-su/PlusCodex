@@ -109,6 +109,7 @@
 "%@ 주간" = "%@ weekly";
 "네트워크 연결 없음" = "No network connection";
 "사용량 조회 실패" = "Could not check usage";
+"업데이트 확인" = "Check for Updates";
 "업데이트 확인 중" = "Checking for updates";
 "업데이트 확인 중. 최신 버전인지 확인하고 있어요." = "Checking for updates. Making sure you have the latest version.";
 "최신 버전인지 확인하고 있어요." = "Making sure you have the latest version.";

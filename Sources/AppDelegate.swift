@@ -145,6 +145,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let controller = ProviderStatusController(provider: provider, settings: providerSettings)
             controller.onOpen = { [weak self] in self?.prepareMenuOpenUpdateCheck() }
             controller.onSettings = { [weak self] in self?.openSettings() }
+            if AppUpdater.supportsUpdates {
+                controller.onCheckForUpdates = { [weak self] in self?.checkForUpdates() }
+            }
             controller.onState = { [weak self] in self?.settingsWindow.update(provider, status: $0) }
             controller.onQuota = { [weak self] in self?.settingsWindow.updateMenuBarQuota(provider, quota: $0) }
             controller.onVisibilityChange = { [weak self] in
@@ -194,7 +197,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.notifications.updateAvailable(version: version, build: build)
         }
         notifications.onUpdateNotificationOpened = { [weak self] in
-            self?.updater.openUpdateFromNotification()
+            self?.checkForUpdates()
         }
         updater.onWillPresentUpdate = { [weak self] in
             self?.builtItems?.menu.cancelTracking()
@@ -517,6 +520,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func quitApp() { NSApp.terminate(nil) }
 
+    @objc private func checkForUpdates() { updater.checkForUpdates() }
+
     @objc private func openSettings() {
         // A status menu can still own input while its item action is being
         // dispatched. Present on the normal run loop after tracking ends.
@@ -609,7 +614,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func fallbackContextMenu() -> NSMenu {
         StatusMenuBuilder.makeContextMenu(target: self, settingsAction: #selector(openSettings),
-                                         quitAction: #selector(quitApp))
+                                          updateAction: updateCheckAction, quitAction: #selector(quitApp))
     }
 
     @objc private func statusClicked() {
@@ -625,8 +630,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func contextMenu() -> NSMenu {
         StatusMenuBuilder.makeContextMenu(disableTitle: L10n.text("Codex 끄기"), target: self,
-                                           settingsAction: #selector(openSettings),
-                                           disableAction: #selector(disableCodex), quitAction: #selector(quitApp))
+                                          settingsAction: #selector(openSettings), updateAction: updateCheckAction,
+                                          disableAction: #selector(disableCodex), quitAction: #selector(quitApp))
+    }
+
+    private var updateCheckAction: Selector? {
+        AppUpdater.supportsUpdates ? #selector(checkForUpdates) : nil
     }
 
     @objc private func disableCodex() {
