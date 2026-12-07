@@ -20,7 +20,8 @@ enum StatusMenuBuilder {
     }
 
     static func makeContextMenu(disableTitle: String? = nil, target: AnyObject,
-                                settingsAction: Selector, disableAction: Selector? = nil, quitAction: Selector) -> NSMenu {
+                                settingsAction: Selector, updateAction: Selector?,
+                                disableAction: Selector? = nil, quitAction: Selector) -> NSMenu {
         let menu = NSMenu()
         if let disableTitle, let disableAction {
             let disable = NSMenuItem(title: disableTitle, action: disableAction, keyEquivalent: "")
@@ -37,6 +38,11 @@ enum StatusMenuBuilder {
             settings.setValue(2, forKey: "preferredImageVisibility") // NSMenuItemImageVisibilityHidden
         }
         menu.addItem(settings)
+        if let updateAction {
+            let update = NSMenuItem(title: L10n.text("업데이트 확인") + "…", action: updateAction, keyEquivalent: "")
+            update.target = target
+            menu.addItem(update)
+        }
         let quit = NSMenuItem(title: L10n.text("PlusCodex 종료"), action: quitAction, keyEquivalent: "q")
         quit.target = target
         menu.addItem(quit)

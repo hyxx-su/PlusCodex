@@ -45,6 +45,7 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
     private var spinFrame = 0
     var onOpen: (() -> Void)?
     var onSettings: (() -> Void)?
+    var onCheckForUpdates: (() -> Void)?
     var onState: ((String) -> Void)?
     var onQuota: ((Quota?) -> Void)?
     var onVisibilityChange: (() -> Void)?
@@ -637,9 +638,10 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
         }
     }
     private func contextMenu() -> NSMenu {
+        let updateAction = onCheckForUpdates == nil ? nil : #selector(checkForUpdates)
         return StatusMenuBuilder.makeContextMenu(disableTitle: L10n.text("%@ 끄기", provider.name), target: self,
-                                           settingsAction: #selector(settingsClicked),
-                                           disableAction: #selector(disable), quitAction: #selector(quit))
+                                                 settingsAction: #selector(settingsClicked), updateAction: updateAction,
+                                                 disableAction: #selector(disable), quitAction: #selector(quit))
     }
     func menuWillOpen(_ menu: NSMenu) {
         menuTracking = true
@@ -660,6 +662,7 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
         DispatchQueue.main.async { self.settings.setEnabled(false, for: self.provider) }
     }
     @objc private func settingsClicked() { onSettings?() }
+    @objc private func checkForUpdates() { onCheckForUpdates?() }
     @objc private func quit() { NSApp.terminate(nil) }
 
     var testHookMenu: NSMenu { menu }

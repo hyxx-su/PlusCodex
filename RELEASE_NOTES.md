@@ -1,3 +1,33 @@
+# PlusCodex v1.2.7
+
+메뉴 막대에서 업데이트를 직접 확인하고, 건너뛴 버전도 다시 설치할 수 있습니다.
+
+PlusCodex의 **v1.0.0~v1.9.9는 베타 버전**입니다. 기존 앱에서 업데이트할 수 있도록 GitHub Latest로 제공합니다.
+
+## 주요 변경사항
+
+- 메뉴 막대 아이콘을 우클릭하면 ‘설정…’ 바로 아래에서 ‘업데이트 확인…’을 선택할 수 있습니다.
+- 이전에 건너뛴 버전도 수동으로 다시 확인할 수 있습니다. 자동 확인이 진행 중이면 끝난 뒤 수동 확인을 이어갑니다.
+
+## 설치 및 업데이트
+
+- 기존 앱은 자동으로 새 버전을 확인합니다. 안내가 뜨면 ‘업데이트 설치’를 선택하세요.
+- 수동 설치는 [PlusCodex-1.2.7.dmg](https://github.com/hyxx-su/PlusCodex/releases/download/v1.2.7/PlusCodex-1.2.7.dmg)를 이용하세요.
+- Apple Silicon Mac과 macOS 14 이상을 지원합니다.
+
+## 알려진 제한 사항
+
+- 이 배포본은 Apple Development 서명을 사용합니다. Developer ID 서명과 Apple 공증은 적용되지 않았습니다.
+
+## English
+
+- Choose Check for Updates… below Settings… in the menu bar icon’s context menu.
+- Manual checks can find previously skipped versions. A manual check requested during a background check runs when the updater is ready.
+- Existing installations check for the update automatically and install it after you select Install Update.
+- Requires Apple Silicon and macOS 14 or later. Apple Development signed, without Developer ID signing or Apple notarization.
+
+---
+
 # PlusCodex v1.2.6
 
 Codex의 진행 중인 작업과 완료·승인 알림을 더 정확하게 표시하고, 작업 상태를 확인할 때 쓰는 CPU와 메모리를 줄였습니다.
