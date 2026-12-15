@@ -1,3 +1,40 @@
+# PlusCodex v1.2.8
+
+OpenAI API 키로 로그인한 Codex에서도 작업 상태와 완료·승인 알림을 확인할 수 있습니다.
+
+PlusCodex의 **v1.0.0~v1.9.9는 베타 버전**입니다. 기존 앱에서 업데이트할 수 있도록 GitHub Latest로 제공합니다.
+
+## 주요 변경사항
+
+- OpenAI API 키로 Codex에 로그인하면 메뉴 막대에 ‘API’가 표시됩니다. 진행 중인 작업을 확인하고 완료·승인 알림을 받을 수 있습니다.
+- ‘API 사용량 보기’를 누르면 OpenAI 사용량 페이지가 열립니다. API 키 모드에서는 구독 한도 알림과 자동 깨우기를 잠시 끄고, ChatGPT로 돌아오면 기존 설정을 복원합니다.
+- 계정을 바꿀 때 이전 작업과 알림이 섞이는 문제를 줄이고, 오래 걸리는 작업도 진행 중인 동안 강조 표시를 유지합니다.
+- 사용량 조회가 늦어지면 최근 조회 결과와 재시도 상태를 구분해 표시합니다. Claude와 Gemini의 조회 제한 처리도 개선했습니다.
+- 첫 실행 시 macOS에서 알림 권한을 바로 요청합니다. 전체 화면에서 설정 창이 뒤로 가는 문제도 수정했습니다.
+
+## 설치 및 업데이트
+
+- 기존 사용자는 메뉴 막대 아이콘을 우클릭한 뒤 ‘업데이트 확인…’을 선택하세요. 자동 확인 안내에서도 ‘업데이트 설치’를 선택할 수 있습니다.
+- 수동 설치는 [PlusCodex-1.2.8.dmg](https://github.com/hyxx-su/PlusCodex/releases/download/v1.2.8/PlusCodex-1.2.8.dmg)를 이용하세요.
+- Apple Silicon Mac과 macOS 14 이상을 지원합니다.
+
+## 알려진 제한 사항
+
+- API 키 모드에서는 현재 로그인 이후 시작한 것으로 확인되는 Codex 데스크톱 작업을 표시합니다. 채팅 생성 시점을 확인할 수 없으면 제목을 ‘Codex 채팅’으로 표시합니다.
+- 이 배포본은 Apple Development 서명을 사용합니다. Developer ID 서명과 Apple 공증은 적용되지 않았습니다.
+
+## English
+
+- Sign in to Codex with an OpenAI API key to see ‘API’ in the menu bar, track running tasks and receive completion and approval notifications.
+- Choose View API usage to open the OpenAI dashboard. Subscription alerts and automatic wake are paused in API key mode. Your preferences return when you switch back to ChatGPT.
+- Task and notification handling is more reliable when switching accounts. Long-running tasks stay highlighted while in progress.
+- Recent usage is labeled when a refresh is delayed. Rate limit handling has improved for Claude and Gemini.
+- PlusCodex now uses the macOS notification prompt directly on first launch. Settings also stays in front in full-screen spaces.
+- API key mode tracks verified Codex desktop tasks from the current session. Unverified chat titles are hidden.
+- Choose Check for Updates… from the menu bar icon’s context menu. Requires Apple Silicon and macOS 14 or later. Apple Development signed, without Developer ID signing or Apple notarization.
+
+---
+
 # PlusCodex v1.2.7
 
 메뉴 막대에서 업데이트를 직접 확인하고, 건너뛴 버전도 다시 설치할 수 있습니다.

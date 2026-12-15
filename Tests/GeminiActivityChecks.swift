@@ -5,8 +5,9 @@ import AppKit
 
     static func snapshot(input: Double = 1000, modified: Double = 1010, viewed: Double = 1001,
                          running: Bool = false, step: Int = 0, reason: String = "",
-                         waiting: Bool = false, unread: Bool = false) -> (activities: [ThreadActivity], viewedAt: [String: Double]) {
-        ExternalUsageClient.parseAntigravityTrajectories(["trajectorySummaries": [id: [
+                         waiting: Bool = false, unread: Bool = false,
+                         taskID: String = id) -> (activities: [ThreadActivity], viewedAt: [String: Double]) {
+        ExternalUsageClient.parseAntigravityTrajectories(["trajectorySummaries": [taskID: [
             "summary": "Fixture task", "status": running ? "CASCADE_RUN_STATUS_RUNNING" : "CASCADE_RUN_STATUS_IDLE",
             "trajectoryId": "stable-trajectory", "lastUserInputTime": input,
             "lastModifiedTime": modified, "lastUserInputStepIndex": step,
@@ -147,7 +148,125 @@ import AppKit
             == [L10n.text("%@ 끄기", "Gemini"), L10n.text("설정") + "…",
                 L10n.text("업데이트 확인") + "…", L10n.text("PlusCodex 종료")],
             "Accessibility setup belongs to Gemini activation, not its context menu")
+        verifyAccountIsolation(defaults: defaults)
+        verifyPolling(defaults: defaults)
         print("PASS: foreground URL validation, stale-view cleanup, reading dwell, other-chat isolation, permission fallback, reconnect/sleep guards and new-turn notifications")
         print("PASS: Gemini completion/failure/attention callbacks, same-step new turns, stable task identity, external reads, no duplicate alerts, initial cleanup and explicit unread")
+    }
+
+    private static func waitFor(_ condition: () -> Bool) {
+        let end = Date().addingTimeInterval(3)
+        while !condition() && Date() < end {
+            _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        precondition(condition(), "Gemini fixture did not finish")
+    }
+
+    private static func verifyAccountIsolation(defaults: UserDefaults) {
+        let settings = ProviderSettings(defaults: defaults)
+        settings.setEnabled(true, for: .gemini)
+        defer { settings.setEnabled(false, for: .gemini) }
+        var email: String?
+        var revision = Data([1])
+        let controller = ProviderStatusController(provider: .gemini, settings: settings,
+            fetchUsage: { _ in
+                let quota = QuotaSnapshot(quota: Quota(primary: nil, secondary: nil),
+                                          account: CodexAccount(email: email, planType: nil))
+                return .init(snapshot: quota, activityEmail: email)
+            }, authenticationRevision: { _ in revision }, activitySource: .init(loginRevision: { nil }),
+            activityDefaults: defaults)
+        func select(_ next: String?) {
+            email = next
+            controller.presentation(offline: true, checking: false)
+            controller.presentation(offline: false, checking: false)
+            waitFor { !controller.testHookFetching }
+        }
+        var reads = 0, attention = 0, completions = 0
+        controller.onRead = { _ in reads += 1 }
+        controller.onAttention = { _ in attention += 1 }
+        controller.onCompletion = { _ in completions += 1 }
+        let pending = snapshot(waiting: true, taskID: UUID().uuidString).activities[0]
+        let request = pending.pendingRequests.first!.identity
+        let read = snapshot(viewed: 1010)
+        let unread = snapshot(unread: true)
+        select("a@example.com")
+        controller.testHookApplyActivities(read.activities + [pending], viewedAt: read.viewedAt)
+        precondition(reads == 1 && attention == 1 && controller.isAttentionRequestCurrent(id: pending.id, identity: request))
+        select("b@example.com")
+        precondition(controller.testHookActivityItem.isHidden && !controller.isAttentionRequestCurrent(id: pending.id, identity: request))
+        controller.testHookApplyActivities(unread.activities)
+        precondition(!controller.testHookActivityItem.isHidden && completions == 0,
+                     "An identical conversation and turn must not inherit account A's receipt")
+        controller.testHookApplyActivities(unread.activities + [pending])
+        precondition(attention == 2, "Pending request deduplication must be account-specific")
+        select(" A@EXAMPLE.COM ")
+        controller.testHookApplyActivities(unread.activities)
+        precondition(controller.testHookActivityItem.isHidden, "Switching back must restore only A's receipt")
+        select(nil)
+        controller.testHookApplyActivities(read.activities + [pending], viewedAt: read.viewedAt)
+        revision = Data([2])
+        select(nil)
+        precondition(controller.testHookActivityItem.isHidden)
+        controller.testHookApplyActivities(unread.activities)
+        precondition(!controller.testHookActivityItem.isHidden, "Anonymous credentials cannot share receipts")
+        controller.testHookApplyActivities([pending])
+        settings.setEnabled(false, for: .gemini)
+        controller.startActivityMonitoring()
+        settings.setEnabled(true, for: .gemini)
+        controller.testHookApplyActivities([pending])
+        precondition(attention == 5, "Disabling must also end an unidentified notification session")
+    }
+
+    private static func verifyPolling(defaults: UserDefaults) {
+        let settings = ProviderSettings(defaults: defaults)
+        for changeAccount in [false, true] {
+            settings.setEnabled(true, for: .gemini)
+            let started = DispatchSemaphore(value: 0), finish = DispatchSemaphore(value: 0)
+            let lock = NSLock()
+            var calls = 0, active = 0, peak = 0
+            let source = ProviderStatusController.GeminiActivitySource(running: { true }, foregroundPID: { nil },
+                loginRevision: { nil }, fetch: {
+                    lock.lock()
+                    calls += 1
+                    active += 1
+                    peak = max(peak, active)
+                    let first = calls == 1
+                    lock.unlock()
+                    defer { lock.lock(); active -= 1; lock.unlock() }
+                    if first {
+                        started.signal()
+                        precondition(finish.wait(timeout: .now() + 3) == .success)
+                        return snapshot(waiting: true)
+                    }
+                    return snapshot(viewed: 1010)
+                })
+            let controller = ProviderStatusController(provider: .gemini, settings: settings,
+                fetchUsage: { _ in
+                    .init(snapshot: QuotaSnapshot(quota: Quota(primary: nil, secondary: nil), account: nil),
+                          activityEmail: "new@example.com")
+                }, authenticationRevision: { _ in nil }, activitySource: source, activityDefaults: defaults)
+            var stale = 0, reads = 0
+            controller.onAttention = { _ in stale += 1 }
+            controller.onRead = { _ in reads += 1 }
+            controller.startActivityMonitoring()
+            precondition(started.wait(timeout: .now() + 3) == .success)
+            if changeAccount {
+                controller.refresh()
+                waitFor { !controller.testHookFetching }
+            } else {
+                settings.setEnabled(false, for: .gemini)
+                controller.startActivityMonitoring()
+                precondition(controller.testHookActivityPolling, "Disabling cannot release an unfinished worker")
+                settings.setEnabled(true, for: .gemini)
+            }
+            controller.startActivityMonitoring()
+            finish.signal()
+            waitFor { !controller.testHookActivityPolling }
+            precondition(calls == 2 && peak == 1, "Exactly one fresh poll must follow the obsolete worker")
+            precondition(stale == 0 && reads == 1 && controller.testHookActivityItem.isHidden,
+                         "A stale worker cannot emit events or overwrite the new account")
+            settings.setEnabled(false, for: .gemini)
+            controller.startActivityMonitoring()
+        }
     }
 }

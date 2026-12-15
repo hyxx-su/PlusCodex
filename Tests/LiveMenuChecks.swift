@@ -4,6 +4,7 @@ import AppKit
     static func main() {
         _ = NSApplication.shared
         checkProviderPanelReuse()
+        checkAPIKeyLogin()
         func quota(_ used: Double) -> Quota {
             Quota(primary: QuotaWindow(usedPercent: used, windowDurationMins: 300, resetsAt: nil), secondary: nil)
         }
@@ -213,6 +214,62 @@ import AppKit
     }
 }
 
+private func checkAPIKeyLogin() {
+    let delegate = AppDelegate()
+    let previous = Quota(primary: QuotaWindow(usedPercent: 25, windowDurationMins: 300, resetsAt: nil),
+                         secondary: nil)
+    delegate.testHookSetQuota(previous)
+    delegate.testHookRenderForMenu()
+    let menu = delegate.testHookMenu!
+    let list = menu.items.compactMap { $0.view as? ThreadActivityView }.first!
+    let task = ThreadActivity(id: UUID().uuidString, title: "작업", runtime: "active", unread: false, updatedAt: 1)
+    delegate.testHookSetActivities([task])
+    delegate.testHookSetMenuTracking(true)
+    // Even an inconsistent snapshot must never show a ChatGPT limit on the API surface.
+    let key = QuotaSnapshot(quota: previous, account: .init(email: nil, planType: nil, type: "apiKey"))
+    delegate.testHookApplySnapshot(key)
+    let api = delegate.testHookDashboardView as! CodexAPIKeyMenuView
+    precondition(delegate.testHookMenuBarText == "API" && list.frame.height == 0)
+    precondition(api.accessibilityLabel()?.contains("작업 확인 중") == true)
+    precondition(menu.items.filter { $0.action != nil && !$0.isHidden }.map(\.keyEquivalent) == [",", "q"])
+    delegate.testHookSetActivities([])
+    precondition(api.accessibilityLabel()?.contains("작업 대기 중") == true)
+    let idleHeight = menu.size.height
+    delegate.testHookSetActivities([task])
+    delegate.testHookApplySnapshot(key)
+    precondition(delegate.testHookDashboardView === api && list.frame.height == 42)
+    precondition(api.accessibilityLabel()?.contains("작업 1개 진행 중") == true)
+    precondition(menu.size.height > idleHeight + list.frame.height)
+    delegate.testHookSetActivities([task], connected: false)
+    precondition(api.accessibilityLabel()?.contains("작업 확인 중") == true)
+    delegate.testHookApplyFailure(.timedOut(.account))
+    precondition(delegate.testHookDashboardView === api && menu.size.height == idleHeight)
+    precondition(delegate.testHookMenuBarText == "API" && list.frame.height == 0)
+    delegate.testHookApplySnapshot(key)
+    delegate.testHookSetActivities([task])
+    delegate.testHookSetMenuTracking(false)
+    delegate.testHookSetPresentation(offline: false, checking: true)
+    precondition((delegate.testHookDashboardView as? QuotaMenuView)?.checkingForUpdates == true)
+    delegate.testHookSetPresentation(offline: false, checking: false)
+    precondition(delegate.testHookDashboardView is CodexAPIKeyMenuView && list.frame.height == 42)
+    delegate.testHookSetPresentation(offline: true, checking: false)
+    precondition((delegate.testHookDashboardView as? QuotaMenuView)?.offline == true)
+    delegate.testHookSetPresentation(offline: false, checking: false)
+    precondition(delegate.testHookDashboardView is CodexAPIKeyMenuView && list.frame.height == 42)
+    delegate.testHookSetMenuTracking(true)
+    delegate.testHookApplySnapshot(QuotaSnapshot(quota: previous, account: nil))
+    precondition(delegate.testHookMenu === menu && list.frame.height == 0)
+    precondition(delegate.testHookMenuBarText != "API")
+    precondition((delegate.testHookDashboardView as? QuotaMenuView)?.testHookDisplayedPercents == [75])
+    precondition(menu.items.filter { $0.action != nil && !$0.isHidden }.count == 2)
+    delegate.testHookApplySnapshot(key)
+    delegate.testHookSetActivities([task])
+    delegate.testHookApplySnapshot(key, signedOut: true)
+    precondition((delegate.testHookDashboardView as? QuotaMenuView)?.showsFailureScreen == true)
+    precondition(delegate.testHookMenuBarText != "API" && list.frame.height == 0)
+    print("PASS: API key menu, task counts, repeated refresh, unknown identity and sign-out")
+}
+
 private func checkProviderPanelReuse() {
     let suite = "PlusCodex.panel-reuse.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
@@ -263,7 +320,14 @@ private func checkProviderPanelReuse() {
         precondition(!panel().intro)
         controller.testHookSetFailure("test failure")
         precondition(panel().showsFailureScreen)
+        let menu = controller.testHookMenu
+        controller.menuWillOpen(menu)
         controller.testHookSetFailure(nil)
-        precondition(!panel().showsFailureScreen)
+        precondition(!panel().showsFailureScreen && panel().testHookDisplayedPercents == [75])
+        render(initial, offline: true)
+        precondition(panel().offline)
+        render(initial)
+        precondition(!panel().offline && controller.testHookMenu === menu)
+        controller.menuDidClose(menu)
     }
 }

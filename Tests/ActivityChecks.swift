@@ -207,6 +207,24 @@ struct ActivityChecks {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 60),
                               styleMask: .borderless, backing: .buffered, defer: false)
         window.contentView?.addSubview(row)
+        let motionAllowed = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        var running = ThreadActivity(id: id, title: "작업", runtime: "active",
+            latestTurn: ThreadTurnState(key: "long", id: "long", status: "inProgress"),
+            unread: false, updatedAt: 1)
+        row.update(activity: running)
+        precondition(row.testHookShimmerAnimating == motionAllowed)
+        running.stateConfirmed = false
+        running.isQuietHistoryTurn = true
+        row.update(activity: running)
+        precondition(row.testHookShimmerAnimating == motionAllowed, "Silence alone must not stop the sweep")
+        running.isQuietHistoryTurn = false
+        row.update(activity: running)
+        precondition(!row.testHookShimmerAnimating, "A pending snapshot cannot animate a retained row")
+        running.isQuietHistoryTurn = true
+        row.update(activity: running)
+        precondition(row.testHookShimmerAnimating == motionAllowed, "A complete read restores the sweep")
+        row.update(activity: activity)
+        precondition(!row.testHookShimmerAnimating, "An unread completion must stop the sweep")
         row.testHookSetHovered(true)
         row.removeFromSuperview()
         precondition(!row.testHookHovered, "Detaching a menu row must clear stale hover")
@@ -215,6 +233,8 @@ struct ActivityChecks {
         checkAccountDelivery()
         checkLongMetadataGap()
         checkWorkspaceRecords()
+        checkHistorySession()
+        checkWorkspaceResumeOwnership()
 
         if CommandLine.arguments.contains("--live") {
             var receivedRunning = false
@@ -230,6 +250,139 @@ struct ActivityChecks {
             precondition(receivedRunning, "No running task received in menu tracking mode")
             print("PASS: live running task delivered in menu tracking mode")
         }
+    }
+
+    private static func checkHistorySession() {
+        let suite = "history-session-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let email = "fixture@example.invalid"
+        let a = CodexActivityPrincipal(userID: "User", accountID: "A")
+        let b = CodexActivityPrincipal(userID: "User", accountID: "B")
+        var now = Date(timeIntervalSince1970: 1_700_000_000)
+        let first = now
+        let login = CodexAuthRevision(modifiedAt: first, size: 256, fileNumber: 1)
+        let rotation = CodexAuthRevision(modifiedAt: first, size: 256, fileNumber: 2)
+        func launch() -> ThreadActivityMonitor {
+            ThreadActivityMonitor(defaults: defaults, eventClock: { now }) { _, _ in }
+        }
+        func verify(_ monitor: ThreadActivityMonitor, _ principal: CodexActivityPrincipal,
+                    _ revision: CodexAuthRevision, since: Date) {
+            monitor.selectAccount(email, principal: principal, authRevision: revision)
+            monitor.testHookDisconnected()
+            precondition(monitor.testHookLegacyHistoryNotBefore == since)
+        }
+        verify(launch(), a, login, since: first)
+        now.addTimeInterval(10)
+        let relaunched = launch()
+        relaunched.selectAccount(email)
+        verify(relaunched, a, login, since: first)
+        relaunched.selectAccount(email, authRevision: rotation)
+        now.addTimeInterval(10)
+        verify(relaunched, a, rotation, since: first)
+        verify(launch(), a, rotation, since: first)
+        now.addTimeInterval(10)
+        verify(launch(), a, login, since: now)
+        now.addTimeInterval(10)
+        let switched = launch()
+        verify(switched, b, login, since: now)
+        now.addTimeInterval(10)
+        switched.selectAccount(nil)
+        now.addTimeInterval(10)
+        verify(switched, b, login, since: now)
+        now.addTimeInterval(10)
+        verify(launch(), b, .init(modifiedAt: nil, size: nil, fileNumber: nil), since: now)
+        now.addTimeInterval(10)
+        verify(launch(), b, login, since: now)
+        let initialSession = ThreadRecordScope.apiKeySession(login, fallback: UUID())
+        let renewedSession = ThreadRecordScope.apiKeySession(rotation, fallback: UUID())
+        precondition(initialSession == ThreadRecordScope.apiKeySession(login, fallback: UUID()))
+        precondition(initialSession != renewedSession)
+        let unknown = CodexAuthRevision(modifiedAt: nil, size: nil, fileNumber: nil)
+        precondition(ThreadRecordScope.apiKeySession(unknown, fallback: UUID())
+                     != ThreadRecordScope.apiKeySession(unknown, fallback: UUID()))
+        precondition(ThreadRecordScope.activityAccount(initialSession, .apiKey)
+                     != ThreadRecordScope.activityAccount(initialSession, a))
+        let api = launch()
+        api.selectAccount(initialSession, principal: .apiKey, authRevision: login)
+        api.testHookDisconnected()
+        let apiStart = now
+        now.addTimeInterval(20)
+        api.selectAccount(initialSession, principal: .apiKey, authRevision: login)
+        api.testHookDisconnected()
+        precondition(api.testHookLegacyHistoryNotBefore == apiStart)
+        api.selectAccount(renewedSession, principal: .apiKey, authRevision: rotation)
+        api.testHookDisconnected()
+        precondition(api.testHookLegacyHistoryNotBefore == now)
+        print("PASS: workspace history boundary survives verified relaunch and rotation, rejects uncertain sessions")
+    }
+
+    private static func checkWorkspaceResumeOwnership() {
+        let suite = "resume-ownership-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let email = "fixture@example.invalid"
+        let a = CodexActivityPrincipal(userID: "user", accountID: "A")
+        let b = CodexActivityPrincipal(userID: "user", accountID: "B")
+        var rows: [ThreadActivity] = [], completed: [String] = [], read: [String] = []
+        let start = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 31 * 86400 - 120)
+        var now = start
+        func launch() -> ThreadActivityMonitor {
+            let monitor = ThreadActivityMonitor(defaults: defaults, eventClock: { now }) { incoming, _ in rows = incoming }
+            monitor.onCompletion = { completed.append($0.latestTurn!.id) }
+            monitor.onRead = { read.append($0.latestTurn!.id) }
+            return monitor
+        }
+        var monitor = launch()
+        let revision = CodexAuthRevision(modifiedAt: start, size: 256, fileNumber: 1)
+        func apply(_ turn: String, at seconds: Double, chat: String = "chat",
+                   completed: Bool = false, resumed: Bool = false, unread: Bool = false) {
+            let stamp = start.addingTimeInterval(seconds).timeIntervalSince1970
+            let row = ThreadActivity(id: chat, title: "fixture", runtime: completed ? "idle" : "active",
+                latestTurn: ThreadTurnState(key: turn, id: turn, status: completed ? "completed" : "inProgress",
+                                            startedAtMs: stamp * 1000),
+                unread: unread, updatedAt: stamp)
+            monitor.testHookHistorySnapshot(.init(activities: [row], readIDs: completed && !unread ? [chat] : [],
+                                                  archivedIDs: [], resumedIDs: resumed ? [chat] : []))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        monitor.selectAccount(email, principal: a, authRevision: revision)
+        monitor.testHookDisconnected()
+        now.addTimeInterval(20)
+        apply("A-turn", at: 15, resumed: true)
+        precondition(rows.count == 1)
+        monitor.testHookHistorySnapshot(.init(activities: [], readIDs: [], archivedIDs: []))
+        now.addTimeInterval(20)
+        monitor.selectAccount(nil)
+        monitor.testHookDisconnected()
+        monitor.selectAccount(email, principal: b, authRevision: revision)
+        apply("A-turn", at: 15)
+        precondition(rows.isEmpty, "B created the chat but A resumed this turn")
+        now.addTimeInterval(30)
+        monitor = launch()
+        monitor.selectAccount(email, principal: b, authRevision: revision)
+        apply("A-turn", at: 15)
+        precondition(rows.isEmpty)
+        apply("A-late", at: 35)
+        precondition(rows.isEmpty, "A later turn can surface in SQL only after the switch")
+        apply("A-late", at: 35, completed: true)
+        precondition(completed.isEmpty && read.isEmpty)
+        now.addTimeInterval(31 * 86400)
+        apply("other-resume", at: 31 * 86400 + 60, chat: "other-chat", resumed: true)
+        let markers = defaults.stringArray(forKey: "codexResumedChats.v1") ?? []
+        precondition(markers.count == 2 && markers.allSatisfy { Data(base64Encoded: $0)?.count == 32 })
+        monitor = launch()
+        monitor.selectAccount(email, principal: b, authRevision: revision)
+        apply("A-late", at: 35, completed: true, unread: true)
+        precondition(rows.isEmpty && completed.isEmpty && read.isEmpty,
+                     "A new shared chat after 30 days must not uncover a previous workspace's unread title")
+        apply("other", at: 10, chat: "B-owned")
+        precondition(rows.map(\.id) == ["B-owned"], "Do not hide unrelated B-owned work")
+        apply("B-turn", at: 50)
+        precondition(rows.first?.latestTurn?.id == "B-turn")
+        apply("B-turn", at: 50, completed: true)
+        precondition(completed == ["B-turn"] && read == completed)
+        print("PASS: changing to a resumed chat's creator does not transfer a previous turn")
     }
 
     private static func checkLongMetadataGap() {
@@ -296,7 +449,7 @@ struct ActivityChecks {
 
     private static func checkAccountDelivery() {
         let first = CodexActivityPrincipal(userID: "user", accountID: "workspace-A")
-        let other = CodexActivityPrincipal(userID: first.userID, accountID: "workspace-B")
+        let other = CodexActivityPrincipal(userID: "user", accountID: "workspace-B")
         for switchWorkspace in [false, true] {
             let email = "activity-\(UUID().uuidString)@example.invalid"
             let scope = ThreadRecordScope.activityAccount(email, first)
@@ -407,6 +560,24 @@ struct ActivityChecks {
         precondition(rows.map(\.id) == [own] && completed.isEmpty, "Trust must not carry from a root into a later child turn")
         try Data((header + start(started)).utf8).write(to: log, options: .atomic)
         poll(at: now)
+        poll(at: now.addingTimeInterval(148))
+        precondition(rows.first { $0.id == chat }?.isQuietHistoryTurn == true && completed.isEmpty,
+                     "A verified resumed turn keeps animating through a quiet interval")
+        monitor.testHookDisconnected()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        precondition(rows.first { $0.id == chat }?.isQuietHistoryTurn == false)
+        _ = try monitor.testHookReceive(["type": "response", "method": "initialize",
+            "result": ["clientId": "reconnected"]], following: own)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        precondition(rows.first { $0.id == chat }?.isQuietHistoryTurn == false,
+                     "A new socket alone must not restore a retained animation")
+        poll(at: now.addingTimeInterval(148.5))
+        precondition(rows.first { $0.id == chat }?.isQuietHistoryTurn == true)
+        sql(history, "ALTER TABLE thread_turns RENAME TO unavailable")
+        poll(at: now.addingTimeInterval(149))
+        precondition(rows.first { $0.id == chat }?.isQuietHistoryTurn == false && completed.isEmpty,
+                     "Database failure invalidates the previous history hint without completing the turn")
+        sql(history, "ALTER TABLE unavailable RENAME TO thread_turns")
         let later = now.addingTimeInterval(150)
         let end = #"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"\#(turn)","started_at":\#(started),"completed_at":\#(later.timeIntervalSince1970)}}"# + "\n"
         try Data((header + start(started) + end).utf8).write(to: log, options: .atomic)

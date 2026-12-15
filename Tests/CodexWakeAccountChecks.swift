@@ -55,6 +55,37 @@ import Foundation
         precondition(sample(800) == nil, "An old empty sample cannot bootstrap a new send")
         settings.nextAttemptAt = base.addingTimeInterval(20000)
         precondition(sample(860) == nil, "Ambiguous reservations block bootstrap")
+        let email = "same@example.test"
+        precondition(ThreadRecordScope.confirmQuotaIdentity(email, workspace: nil, defaults: defaults))
+        settings.selectAccount(email)
+        precondition(sample(900) == nil)
+        precondition(ThreadRecordScope.confirmQuotaIdentity(email, workspace: "one", defaults: defaults))
+        settings.selectAccount(email, workspace: "one")
+        precondition(settings.observation == nil && settings.scheduledResetAt == nil)
+        precondition(sample(960) == nil, "An email-only observation cannot bootstrap a workspace")
+        settings.selectAccount(email, workspace: "two")
+        precondition(sample(1020) == nil, "The first zero sample in a different workspace is not confirmation")
+        precondition(sample(1080) != nil)
+        let currentAccount = settings.accountIdentity
+        settings.recordAttempt(at: base.addingTimeInterval(1080))
+        settings.selectAccount(email, workspace: "one")
+        precondition(settings.lastAttemptAt == nil && settings.observation?.fetchedAt == base.addingTimeInterval(960))
+        settings.selectAccount(email, workspace: "two")
+        let reloaded = CodexWakeSettings(defaults: defaults)
+        precondition(reloaded.accountIdentity == currentAccount && reloaded.lastAttemptAt == base.addingTimeInterval(1080))
+        let relaunchedDefaults = UserDefaults(suiteName: suite)!
+        precondition(!ThreadRecordScope.confirmQuotaIdentity(email.uppercased(), workspace: nil, defaults: relaunchedDefaults),
+                     "Missing workspace metadata on restart must not allow a second wake")
+        precondition(ThreadRecordScope.confirmQuotaIdentity("legacy@example.test", workspace: nil, defaults: relaunchedDefaults),
+                     "Existing email-only clients are not affected by another verified account")
+        precondition(ThreadRecordScope.confirmQuotaIdentity(email, workspace: "two", defaults: relaunchedDefaults))
+        settings.selectAccount("C", workspace: "new")
+        precondition(settings.nextAttemptAt == base.addingTimeInterval(18000),
+                     "Migration keeps an old in-flight reservation without adopting the old schedule")
+        precondition(QuotaSnapshot.isFresh(requestStartedAt: base, now: base.addingTimeInterval(60)))
+        for age in [-1.0, 60.1, 3600] {
+            precondition(!QuotaSnapshot.isFresh(requestStartedAt: base, now: base.addingTimeInterval(age)))
+        }
         print("PASS: legacy migration, unused account bootstrap, account round trips, late completion ownership, relaunch and ambiguous reservation")
     }
 }

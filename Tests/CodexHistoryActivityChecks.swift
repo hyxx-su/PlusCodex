@@ -37,6 +37,7 @@ struct CodexHistoryActivityChecks {
         defer { try? FileManager.default.removeItem(at: fixture) }
         try checkFileChangeWakeups(home: fixture)
         try checkRolloutBlockBoundaries(home: fixture)
+        try checkAPIKeyHistory(home: fixture.appendingPathComponent("api-key"))
         let state = fixture.appendingPathComponent("state_5.sqlite")
         let history = fixture.appendingPathComponent("thread_history_1.sqlite")
         let id = "00000000-0000-4000-8000-000000000001"
@@ -62,9 +63,9 @@ struct CodexHistoryActivityChecks {
             INSERT INTO thread_turns VALUES ('\(id)', 'current-turn', 'inProgress', \(seconds - 10), NULL, 2);
             INSERT INTO thread_turns VALUES ('\(other)', 'subagent-turn', 'inProgress', \(seconds - 10), NULL, 1);
             """)
-        func read(observedTurns: [String: ThreadTurnState] = [:]) throws -> CodexHistoryActivity.Snapshot {
+        func read(observedTurns: [String: ThreadTurnState] = [:], at date: Date? = nil) throws -> CodexHistoryActivity.Snapshot {
             try CodexHistoryActivity.read(home: fixture, desktopLaunchedAt: launch, principal: principal,
-                                          retainingIDs: [id, other], observedTurns: observedTurns, now: now)
+                                          retainingIDs: [id, other], observedTurns: observedTurns, now: date ?? now)
         }
         var snapshot = try read()
         precondition(snapshot.activities.count == 1)
@@ -90,9 +91,19 @@ struct CodexHistoryActivityChecks {
         }
         apply(snapshot)
         precondition(visible.first?.isRunning == true && completions == 0)
+        let lastWrite = Date(timeIntervalSince1970: Double(seconds))
+        apply(try read(at: lastWrite.addingTimeInterval(120)))
+        precondition(visible.first?.stateConfirmed == true && visible.first?.isQuietHistoryTurn == false)
+        for age in [121.0, 148.0, 900.0] {
+            apply(try read(at: lastWrite.addingTimeInterval(age)))
+            precondition(visible.first?.stateConfirmed == false && visible.first?.isQuietHistoryTurn == true
+                         && completions == 0 && failures == 0 && reads == 0,
+                         "Quiet in-progress history is display-only, even after \(age) seconds")
+        }
         try execute(history, "UPDATE thread_turns SET status='completed' WHERE turn_id='current-turn';")
         snapshot = try read()
-        precondition(!snapshot.activities[0].isRunning, "Completed rows may lack completed_at")
+        precondition(!snapshot.activities[0].isRunning && !snapshot.activities[0].isQuietHistoryTurn,
+                     "Completed rows may lack completed_at")
         precondition(snapshot.readIDs.isEmpty && !snapshot.activities[0].unread,
                      "Mismatched read pointers are unknown, not affirmative unread evidence")
         apply(snapshot)
@@ -110,7 +121,11 @@ struct CodexHistoryActivityChecks {
         apply(snapshot)
         precondition(reads == 1 && visible.isEmpty && completions == 1)
 
+        let completedTurn = snapshot.activities[0].latestTurn!
         try execute(history, "INSERT INTO thread_turns VALUES ('\(id)', 'interrupted-turn', 'inProgress', \(seconds - 5), NULL, 3);")
+        let overlap = try read(observedTurns: [id: completedTurn])
+        precondition(overlap.previousReadTurnIDs == [id: "current-turn"] && overlap.previousTurns.isEmpty,
+                     "A receipt for the last completed turn must not replay its completion")
         apply(try read())
         try execute(history, "UPDATE thread_turns SET status='interrupted' WHERE turn_id='interrupted-turn';")
         apply(try read())
@@ -163,22 +178,28 @@ struct CodexHistoryActivityChecks {
         let switched = try CodexHistoryActivity.read(home: fixture, desktopLaunchedAt: launch, principal: principal,
             legacyNotBefore: now.addingTimeInterval(60), now: now)
         precondition(switched.activities.isEmpty, "An account switch must not revive earlier shared legacy work")
+        try execute(history, "UPDATE thread_turns SET status='completed' WHERE turn_id='next-turn';")
+        let afterRestart = try CodexHistoryActivity.read(home: fixture, desktopLaunchedAt: now.addingTimeInterval(10),
+            principal: principal, legacyNotBefore: now.addingTimeInterval(-90), now: now.addingTimeInterval(11))
+        precondition(afterRestart.activities.isEmpty, "An earlier login must not override a newer desktop launch")
 
         // Optional account metadata can disappear during a quota refresh even
         // though the selected account has not changed. Keep its observed work.
         let fixtureAccount = "history-metadata-\(UUID().uuidString)"
-        defer {
-            UserDefaults.standard.removeObject(forKey: "threadCompletionTurns.v2." + ThreadRecordScope.key(fixtureAccount))
-        }
+        let defaults = UserDefaults(suiteName: fixtureAccount)!
+        defer { defaults.removePersistentDomain(forName: fixtureAccount) }
         var recoveredCompletions = 0
         var recoveredRows: [ThreadActivity] = []
-        let recovering = ThreadActivityMonitor { rows, _ in recoveredRows = rows }
+        var verificationTime = now.addingTimeInterval(-45)
+        let recovering = ThreadActivityMonitor(defaults: defaults, eventClock: { verificationTime }) { rows, _ in
+            recoveredRows = rows
+        }
         recovering.onCompletion = { _ in recoveredCompletions += 1 }
         func drain() {
             let deadline = Date().addingTimeInterval(0.03)
             while Date() < deadline { _ = RunLoop.main.run(mode: .default, before: deadline) }
         }
-        try execute(history, "UPDATE thread_turns SET started_at=\(seconds - 30) WHERE turn_id='next-turn';")
+        try execute(history, "UPDATE thread_turns SET status='inProgress', started_at=\(seconds - 30) WHERE turn_id='next-turn';")
         recovering.selectAccount(fixtureAccount)
         recovering.testHookDisconnected()
         drain()
@@ -186,7 +207,8 @@ struct CodexHistoryActivityChecks {
         recovering.testHookHistorySnapshot(try read())
         drain()
         let originalBoundary = recovering.testHookLegacyHistoryNotBefore
-        precondition(originalBoundary == nil, "The first available metadata must not shorten the initial observation window")
+        precondition(originalBoundary == verificationTime, "Unknown history needs a verified initial boundary")
+        verificationTime = now
         recovering.selectAccount(fixtureAccount)
         recovering.testHookDisconnected()
         drain()
@@ -205,7 +227,7 @@ struct CodexHistoryActivityChecks {
         drain()
         precondition(recoveredCompletions == 1 && recoveredRows.first?.unread == true,
                      "A completion during metadata loss must be delivered exactly once after recovery")
-        let otherPrincipal = CodexActivityPrincipal(userID: principal.userID, accountID: "other-account")
+        let otherPrincipal = CodexActivityPrincipal(userID: "fixture-user", accountID: "other-account")
         recovering.selectAccount(fixtureAccount, principal: otherPrincipal)
         recovering.selectAccount(fixtureAccount, principal: principal)
         recovering.testHookDisconnected()
@@ -255,6 +277,113 @@ struct CodexHistoryActivityChecks {
         try execute(history, "CREATE TABLE different_schema (id TEXT);")
         do { _ = try read(); preconditionFailure("Unknown schema must fail") } catch { }
         print("PASS: history lifecycle, read matching, fast turns, dedupe, interruption, failures, stale state, subagents, account isolation, legacy discovery and schema failure")
+    }
+
+    private static func checkAPIKeyHistory(home: URL) throws {
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let state = home.appendingPathComponent("state_5.sqlite")
+        let history = home.appendingPathComponent("thread_history_1.sqlite")
+        let seconds = 1_750_000_000
+        let now = Date(timeIntervalSince1970: Double(seconds))
+        let launch = now.addingTimeInterval(-60)
+        let boundary = now.addingTimeInterval(-30)
+        try execute(state, """
+            CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, title TEXT, archived INTEGER,
+                source TEXT, history_mode TEXT, updated_at INTEGER, recency_at_ms INTEGER,
+                creator_user_id TEXT, creator_account_id TEXT, originator TEXT);
+            CREATE TABLE thread_read_receipts (thread_id TEXT PRIMARY KEY, first_unread_turn TEXT, last_published_turn TEXT);
+            """)
+        try execute(history, """
+            CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, status TEXT, started_at INTEGER,
+                completed_at INTEGER, rollout_ordinal INTEGER, PRIMARY KEY(thread_id, turn_id));
+            """)
+        func insert(_ turn: String, age: Int = 10, user: String? = nil, account: String? = nil,
+                    originator: String = "Codex Desktop", source: String = "vscode",
+                    mode: String = "paginated") throws -> String {
+            let id = UUID().uuidString
+            let userSQL = user.map { "'\($0)'" } ?? "NULL"
+            let accountSQL = account.map { "'\($0)'" } ?? "NULL"
+            try execute(state, """
+                INSERT INTO threads VALUES ('\(id)', NULL, '\(turn)', 0, '\(source)', '\(mode)',
+                    \(seconds), \(seconds * 1000), \(userSQL), \(accountSQL), '\(originator)');
+                INSERT INTO thread_read_receipts VALUES ('\(id)', NULL, '\(turn)');
+                """)
+            try execute(history, """
+                INSERT INTO thread_turns VALUES ('\(id)', '\(turn)', 'inProgress', \(seconds - age), NULL, 1);
+                """)
+            return id
+        }
+        let current = try insert("current")
+        let earlier = try insert("earlier", age: 31)
+        let probes = try [
+            current: "current",
+            insert("owned", user: "fixture-user", account: "fixture-account"): "owned",
+            insert("user-only", user: "fixture-user"): "user-only",
+            insert("account-only", account: "fixture-account"): "account-only",
+            insert("other-origin", originator: "Other"): "other-origin",
+            insert("other-source", source: "cli"): "other-source",
+            insert("other-mode", mode: "legacy"): "other-mode"
+        ]
+        let retained = Set(probes.keys).union([earlier])
+        func read(_ since: Date?, launched: Date, retaining: Set<String> = [],
+                  observed: [String: ThreadTurnState] = [:]) throws -> CodexHistoryActivity.Snapshot {
+            try CodexHistoryActivity.read(home: home, desktopLaunchedAt: launched, principal: .apiKey,
+                retainingIDs: retaining, observedTurns: observed, legacyNotBefore: since, now: now)
+        }
+        let unverified = try read(nil, launched: launch)
+        precondition(unverified.activities.isEmpty, "An API key login without a boundary cannot discover history")
+        let running = try read(boundary, launched: launch)
+        precondition(running.activities.map(\.id) == [current] && running.activities[0].isRunning
+                     && running.activities[0].latestTurn?.id == "current",
+                     "Only a new ownerless Desktop turn may enter API key history")
+        let observed = [current: running.activities[0].latestTurn!]
+        precondition(running.activities[0].title == L10n.text("Codex 채팅"),
+                     "An ownerless chat without creation metadata must not disclose a previous title")
+        try execute(state, """
+            ALTER TABLE threads ADD COLUMN created_at INTEGER;
+            UPDATE threads SET created_at = \(seconds - 60) WHERE id = '\(current)';
+            """)
+        let reused = try read(boundary, launched: launch, observed: observed)
+        precondition(reused.activities.first?.title == L10n.text("Codex 채팅"))
+        try execute(state, "UPDATE threads SET created_at = \(seconds - 15) WHERE id = '\(current)';")
+        let fresh = try read(boundary, launched: launch, observed: observed)
+        precondition(fresh.activities.first?.title == "current")
+        try execute(state, """
+            ALTER TABLE threads ADD COLUMN created_at_ms INTEGER;
+            UPDATE threads SET created_at_ms = \(Int64(boundary.timeIntervalSince1970 * 1000) - 1) WHERE id = '\(current)';
+            """)
+        let prior = try read(boundary, launched: launch, observed: observed)
+        precondition(prior.activities.first?.title == L10n.text("Codex 채팅"))
+        let missing = try read(nil, launched: launch, retaining: retained, observed: observed)
+        precondition(missing.activities.isEmpty && missing.previousTurns.isEmpty && missing.readIDs.isEmpty,
+                     "Even an observed API key turn requires a login boundary")
+        // The older turn is one second before the later boundary in either order.
+        let restarted = try read(launch, launched: boundary, retaining: retained)
+        precondition(restarted.activities.map(\.id) == [current],
+                     "Retention must not bypass a newer Desktop launch or the creator and client filters")
+
+        let pending = try CodexHistoryActivity.terminalTurns(home: home, principal: .apiKey, observed: probes)
+        precondition(pending.isEmpty, "SQL recovery cannot complete an in-progress API key turn")
+        try execute(history, "UPDATE thread_turns SET status='completed', completed_at=\(seconds);")
+        let completed = try read(boundary, launched: launch, retaining: retained, observed: observed)
+        precondition(completed.activities.map(\.id) == [current] && completed.readIDs == [current]
+                     && completed.previousTurns.isEmpty && completed.resumedIDs.isEmpty
+                     && completed.activities[0].latestTurn?.id == "current"
+                     && completed.activities[0].latestTurn?.status == "completed" && !completed.activities[0].isRunning,
+                     "A fresh completion or receipt cannot admit a retained pre-login or foreign turn")
+        var tracker = CompletionTracker()
+        precondition(tracker.update(running.activities, connected: true, now: now).isEmpty)
+        let results = tracker.update(completed.activities, connected: true, now: now)
+        precondition(results.map(\.activity.id) == [current] && results[0].kind == .completed)
+        precondition(tracker.update(completed.activities, connected: true, now: now).isEmpty,
+                     "Replaying an API key completion must not notify twice")
+
+        let terminals = try CodexHistoryActivity.terminalTurns(home: home, principal: .apiKey, observed: probes)
+        precondition(Set(terminals.keys) == [current] && terminals[current]?.id == "current"
+                     && terminals[current]?.status == "completed" && terminals[current]?.wasRead == true,
+                     "SQL recovery must recheck both creator IDs, Desktop origin, source and history mode")
+        let mismatch = try CodexHistoryActivity.terminalTurns(home: home, principal: .apiKey, observed: [current: "earlier"])
+        precondition(mismatch.isEmpty, "A completion must match the observed thread and turn together")
     }
 
     private static func checkFileChangeWakeups(home: URL) throws {
@@ -324,6 +453,19 @@ struct CodexHistoryActivityChecks {
         snapshot = try read()
         precondition(snapshot.activities.first?.latestTurn?.id == turn && snapshot.activities.first?.isRunning == true,
                      "A current local user turn is visible even if the chat was created by an older login")
+        let suite = "history-cold-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let cold = ThreadActivityMonitor(defaults: defaults, eventClock: { now }) { _, _ in }
+        cold.selectAccount("fresh@example.invalid", principal: principal)
+        cold.testHookDisconnected()
+        let beforeLaunch = try read(switchAt: cold.testHookLegacyHistoryNotBefore)
+        precondition(beforeLaunch.activities.isEmpty, "First selection must not claim earlier work from another login")
+        try write(start(turn, at: seconds + 1, trigger: "composer", root: turn))
+        let resumedAfterLaunch = try read(switchAt: cold.testHookLegacyHistoryNotBefore, at: now.addingTimeInterval(2))
+        precondition(resumedAfterLaunch.activities.first?.latestTurn?.id == turn,
+                     "Old chats resumed after verification must remain visible")
+        try write(started)
         snapshot = try read(switchAt: now.addingTimeInterval(-3))
         precondition(snapshot.activities.isEmpty, "A turn started before the current account window is excluded")
         try write(completed)
@@ -596,6 +738,8 @@ struct CodexHistoryActivityChecks {
         let contested = try read(running, after: 1)
         precondition(Set(states(contested).values.map(\.id)) == Set(turns) && contested.previousTurns.isEmpty)
         precondition(contested.activities.filter { !$0.stateConfirmed && $0.isRunning }.count == 1)
+        precondition(!contested.activities.contains(where: \.isQuietHistoryTurn),
+                     "An unread file suffix may contain a completion, even for a retained active turn")
         let caughtUp = try read(states(contested), after: 180)
         precondition(caughtUp.activities.count == 2 && caughtUp.activities.allSatisfy { $0.latestTurn?.status == "completed" })
         try execute(history, """

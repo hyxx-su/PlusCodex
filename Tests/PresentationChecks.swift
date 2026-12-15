@@ -19,6 +19,27 @@ private final class StatusMenuActionTarget: NSObject {
     }
 }
 
+/// A click elsewhere can dismiss the popup before its cancellation timer.
+/// Record the attached menu panel's appearance while it is actually hosted.
+private final class MenuAppearanceProbe: NSView {
+    private(set) var observed: NSAppearance.Name?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        observePanel()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        observePanel()
+    }
+
+    private func observePanel() {
+        guard let panel = superview, panel.window != nil else { return }
+        observed = panel.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
+    }
+}
+
 @main struct PresentationChecks {
     static func main() throws {
         _ = NSApplication.shared
@@ -41,14 +62,16 @@ private final class StatusMenuActionTarget: NSObject {
             let menu = NSMenu()
             let item = NSMenuItem()
             let panel = QuotaMenuView(quota: nil, updatedAt: nil, failure: nil)
+            let probe = MenuAppearanceProbe(frame: .zero)
+            panel.addSubview(probe)
             item.view = panel; menu.addItem(item)
-            var observed: NSAppearance.Name?
             let timer = Timer(timeInterval: 0.3, repeats: false) { _ in
-                observed = panel.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
                 menu.cancelTracking()
             }
             RunLoop.main.add(timer, forMode: .eventTracking)
             menu.popUpFollowingSystemAppearance(from: button)
+            timer.invalidate()
+            let observed = probe.observed
             precondition(observed == name, "Popup must follow system: expected \(name), actual \(String(describing: observed))")
             precondition(button.subviews.isEmpty, "Temporary popup anchor must be removed")
             button.removeFromSuperview()

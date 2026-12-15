@@ -7,62 +7,170 @@ import UserNotifications
         let suite = "PlusCodex.PermissionOnboardingChecks.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        typealias Guide = PermissionOnboarding
-        func pending(revision: String = "1|1.2.0|22", notifications: Bool = true,
-                     status: UNAuthorizationStatus = .notDetermined, gemini: Bool = false,
-                     accessibility: Bool = false) -> [Guide.Permission] {
-            Guide.pending(defaults: defaults, revision: revision, notificationsNeeded: notifications,
-                          notificationStatus: status, geminiEnabled: gemini, accessibilityGranted: accessibility)
+
+        var reads = 0
+        var requests = 0
+        var opened: [URL] = []
+        func launch(_ status: UNAuthorizationStatus, enabled: Bool = true, settingsOpens: Bool = true) {
+            let before = reads
+            let onboarding = PermissionOnboarding(defaults: defaults, notificationsNeeded: { enabled },
+                readAuthorization: { completion in
+                    reads += 1
+                    completion(status, .banner)
+                },
+                requestAuthorization: { _ in requests += 1 },
+                openSystemSettings: { url in opened.append(url); return settingsOpens })
+            onboarding.checkIfNeeded()
+            onboarding.checkIfNeeded()
+            drainMainQueue()
+            withExtendedLifetime(onboarding) {}
+            precondition(reads == before + (enabled ? 1 : 0))
         }
-        precondition(pending() == [.notifications], "Fresh Codex-only installs need no Accessibility access")
-        precondition(pending(gemini: true) == [.notifications, .accessibility])
-        precondition(pending(status: .authorized, gemini: true, accessibility: true).isEmpty)
-        precondition(pending(status: .provisional, gemini: true, accessibility: true).isEmpty)
-        precondition(pending(notifications: false).isEmpty, "Disabled features must not demand permissions")
-        precondition(pending(status: .denied) == [.notifications], "Denied notifications need settings guidance")
-        Guide.recordShown([.notifications], defaults: defaults, revision: "1|1.2.0|22")
-        precondition(pending().isEmpty, "Skipping must not nag again on the same build")
-        precondition(pending(gemini: true) == [.accessibility], "Enabling Gemini later still explains its permission")
-        Guide.recordShown([.accessibility], defaults: defaults, revision: "1|1.2.0|22")
-        precondition(pending(gemini: true).isEmpty)
-        precondition(pending(revision: "1|1.2.1|23", gemini: true) == [.notifications, .accessibility],
-                     "An update should explain permissions that are still missing")
-        precondition(pending(revision: "1|1.2.1|23", status: .authorized, gemini: true,
-                             accessibility: true).isEmpty, "Updates must not ask again for granted permissions")
-        var accessibilityRequests = 0
-        var settingsOpened: [URL] = []
-        let guide = Guide(defaults: defaults, notificationsNeeded: { true }, geminiEnabled: { true },
-            requestAccessibilityPermission: { accessibilityRequests += 1 },
-            openSystemSettings: { settingsOpened.append($0); return true })
-        for permissions: [Guide.Permission] in [[.notifications], [.accessibility], [.notifications, .accessibility]] {
-            guide.testHookBuildWindow(permissions)
-            let content = guide.window!.contentView!
-            let buttons = content.subviews.compactMap { $0 as? NSButton }
-            precondition(buttons.count == permissions.count + 2, "Every guide needs skip and continue controls")
-            precondition(content.subviews.allSatisfy { content.bounds.contains($0.frame) })
-            for label in content.subviews.compactMap({ $0 as? NSTextField }) where !label.stringValue.isEmpty {
-                let needed = label.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: label.frame.width, height: 1000))
-                precondition(needed.height <= label.frame.height + 1, "Clipped guide label: \(label.stringValue)")
-            }
+
+        launch(.notDetermined, enabled: false)
+        launch(.denied, enabled: false)
+        precondition(requests == 0 && opened.isEmpty, "Disabled notifications do not prompt or open Settings")
+
+        launch(.notDetermined)
+        precondition(requests == 1 && opened.isEmpty, "First launch directly requests OS consent")
+
+        launch(.denied, settingsOpens: false)
+        launch(.denied)
+        launch(.denied)
+        let settingsURL = PermissionOnboarding.notificationSettingsURL()
+        precondition(opened == [settingsURL, settingsURL] && requests == 1,
+                     "If opening Settings fails, retry next launch and stop after opening once")
+        let url = URLComponents(url: settingsURL, resolvingAgainstBaseURL: false)!
+        precondition(url.scheme == "x-apple.systempreferences" &&
+            url.path == "com.apple.Notifications-Settings.extension" &&
+            url.queryItems == [URLQueryItem(name: "id", value: Bundle.main.bundleIdentifier!)])
+
+        launch(.authorized)
+        launch(.provisional)
+        precondition(opened.count == 2 && requests == 1, "Granted users see no permission UI")
+
+        launch(.denied)
+        precondition(opened.count == 3 && requests == 1, "A new denial can open Settings again")
+        launch(.notDetermined)
+        precondition(requests == 2 && opened.count == 3, "Resetting permission permits a new native prompt")
+        print("PASS: native consent for fresh installs, one Settings open per denial, disabled and authorized notifications, retry after failed open")
+
+        verifyDeferredRequest(defaults)
+        verifyCancelledAndOverlappingRequests(defaults)
+        print("PASS: deferred permission checks, cancelled enablement, shared consent, stale replies and explicit retry")
+    }
+
+    private static func verifyDeferredRequest(_ defaults: UserDefaults) {
+        var modal = true, sheet = false
+        var reads: [(UNAuthorizationStatus, UNAlertStyle) -> Void] = []
+        var requests: [() -> Void] = []
+        var updates: [UNAuthorizationStatus] = []
+        let onboarding = PermissionOnboarding(defaults: defaults, notificationsNeeded: { true },
+            readAuthorization: { reads.append($0) }, requestAuthorization: { requests.append($0) },
+            openSystemSettings: { _ in preconditionFailure("No settings while granting consent") },
+            isPresentationBlocked: { modal || sheet })
+        onboarding.onAuthorizationChange = { status, _ in updates.append(status) }
+        onboarding.checkIfNeeded()
+        onboarding.checkIfNeeded()
+        precondition(reads.isEmpty && requests.isEmpty)
+        modal = false
+        waitUntil { reads.count == 1 }
+
+        // The sheet appeared after the permission read began.
+        sheet = true
+        reads.removeFirst()(.notDetermined, .none)
+        drainMainQueue()
+        precondition(requests.isEmpty)
+        sheet = false
+        waitUntil { reads.count == 1 }
+        onboarding.enableNotifications()
+        reads.removeFirst()(.notDetermined, .none)
+        drainMainQueue()
+        onboarding.enableNotifications()
+        onboarding.checkIfNeeded()
+        precondition(requests.count == 1 && reads.isEmpty,
+                     "Launch, deferred and manual actions share one outstanding prompt")
+        requests.removeFirst()()
+        waitUntil { reads.count == 1 }
+        reads.removeFirst()(.authorized, .alert)
+        drainMainQueue()
+        onboarding.checkIfNeeded()
+        precondition(updates.last == .authorized && reads.isEmpty && requests.isEmpty)
+
+        onboarding.refreshAuthorization()
+        onboarding.refreshAuthorization()
+        let before = updates.count
+        reads.removeLast()(.provisional, .banner)
+        reads.removeLast()(.denied, .none)
+        drainMainQueue()
+        precondition(updates.count == before + 1 && updates.last == .provisional,
+                     "An old reply cannot undo the refresh after returning from Settings")
+    }
+
+    private static func verifyCancelledAndOverlappingRequests(_ defaults: UserDefaults) {
+        var needed = true
+        var kindEnabled = true
+        var status = UNAuthorizationStatus.notDetermined
+        var requests: [() -> Void] = []
+        var opens = 0
+        let onboarding = PermissionOnboarding(defaults: defaults, notificationsNeeded: { needed },
+            readAuthorization: { $0(status, .banner) }, requestAuthorization: { requests.append($0) },
+            openSystemSettings: { _ in opens += 1; return true })
+        onboarding.checkIfNeeded()
+        onboarding.enableNotifications(ifStillEnabled: { kindEnabled })
+        needed = false
+        kindEnabled = false
+        drainMainQueue()
+        precondition(requests.isEmpty && opens == 0, "Do not prompt for an action cancelled during the read")
+
+        needed = true
+        onboarding.checkIfNeeded()
+        drainMainQueue()
+        precondition(requests.count == 1, "A cancelled read must not consume the launch check")
+        status = .denied
+        requests.removeFirst()()
+        drainMainQueue()
+        drainMainQueue()
+        precondition(opens == 0, "Do not immediately redirect a launch-only denial")
+        onboarding.enableNotifications()
+        onboarding.enableNotifications()
+        drainMainQueue()
+        precondition(opens == 1, "Manual actions can retry a denial, coalescing concurrent clicks")
+
+        status = .notDetermined
+        needed = false
+        onboarding.enableNotifications(ifStillEnabled: { kindEnabled })
+        onboarding.enableNotifications()
+        drainMainQueue()
+        precondition(requests.count == 1, "An explicit action is independent of the launch policy")
+        requests.removeFirst()()
+        drainMainQueue()
+        drainMainQueue()
+        precondition(requests.isEmpty && opens == 1, "A failed native request must not loop or imply denial")
+        onboarding.enableNotifications()
+        drainMainQueue()
+        precondition(requests.count == 1, "The user can retry after a failed native request")
+        onboarding.enableNotifications(ifStillEnabled: { kindEnabled })
+        status = .denied
+        requests.removeFirst()()
+        drainMainQueue()
+        drainMainQueue()
+        precondition(requests.isEmpty && opens == 1, "A new refusal must not open a second permission UI")
+        onboarding.enableNotifications()
+        waitUntil { opens == 2 }
+    }
+
+    private static func drainMainQueue() {
+        var done = false
+        DispatchQueue.main.async { done = true }
+        waitUntil { done }
+    }
+
+    private static func waitUntil(_ condition: () -> Bool) {
+        let deadline = Date().addingTimeInterval(3)
+        while !condition() && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         }
-        let arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
-        defer { UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain) }
-        for language in AppLanguage.allCases {
-            var localizedArguments = arguments
-            localizedArguments["appLanguage"] = language.rawValue
-            UserDefaults.standard.setVolatileDomain(localizedArguments, forName: UserDefaults.argumentDomain)
-            guide.testHookBuildWindow([.accessibility])
-            let button = guide.window!.contentView!.subviews.compactMap { $0 as? NSButton }
-                .first { $0.identifier?.rawValue == "permission-guide-accessibility" }!
-            precondition(button.title == L10n.text("손쉬운 사용 권한 요청"))
-            precondition(button.cell!.cellSize.width <= button.frame.width, "Permission request label must fit")
-            let previousRequests = accessibilityRequests
-            // Dispatch the action directly: a live OS grant may disable the button on the test machine.
-            precondition(NSApp.sendAction(button.action!, to: button.target, from: button))
-            precondition(accessibilityRequests == previousRequests + 1 && settingsOpened.isEmpty,
-                         "Request native consent once; never also open System Settings behind its warning")
-        }
-        print("PASS: Accessibility action requests native consent only, no duplicate Settings launch, localized button labels fit")
-        print("PASS: first install, update, already-granted permissions, disabled features, skip persistence, later Gemini enablement and guide layout")
+        precondition(condition(), "Timed out waiting for the permission coordinator")
     }
 }

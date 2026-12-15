@@ -314,7 +314,12 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
     private var geminiPermissionPoll: Timer?
     private let openDiscordURL: (URL) -> Void
     private let notificationSettings: NotificationSettings
+    private let permissionOnboarding: PermissionOnboarding
     private let wakeSettings: CodexWakeSettings
+    private let loadWakeModels: @Sendable () throws -> [CodexWakeModel]
+    private var codexAPIKeyMode = false
+    private static let codexQuotaNotifications: Set<NotificationKind> = [.quota, .reset, .resetCreditExpiry]
+    private static let wakeSearchKeys = ["Codex 깨우기", "자동으로 깨우기", "깨우기 모델", "깨우기 메시지"]
     private let login: LoginLaunchController
     private let language: LanguageSettings
     private let languagePicker = LanguagePickerButton(frame: .zero)
@@ -392,6 +397,7 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
     private var isSendingSoundTestNotification: Bool { activeSoundTestRequestID != nil }
     private var lastSoundTestRequestID: String?
     private var notificationToggles: [NotificationKind: NSSwitch] = [:]
+    private var codexQuotaDescriptions: [NotificationKind: NSTextField] = [:]
     private var pickerOptions: [SearchOptionButton] = []
     private var pickerCheckmarks: [NSImageView] = []
     private var localizedFields: [(field: NSTextField, key: String)] = []
@@ -414,7 +420,9 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
     private let notificationStatus = NSTextField(labelWithString: L10n.text("앱의 알림을 받습니다."))
 
     init(settings: ProviderSettings, notificationSettings: NotificationSettings = NotificationSettings(),
+         permissionOnboarding: PermissionOnboarding? = nil,
          wakeSettings: CodexWakeSettings = CodexWakeSettings(),
+         loadWakeModels: @escaping @Sendable () throws -> [CodexWakeModel] = { try CodexWakeClient.availableModels() },
          login: LoginLaunchController = LoginLaunchController(),
          language: LanguageSettings = LanguageSettings(),
          claudeAvailability: @escaping () -> ClaudeAvailability.State = { ClaudeAvailability.current() },
@@ -442,7 +450,10 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
         self.openGeminiAccessibility = openGeminiAccessibility
         self.openDiscordURL = openDiscordURL
         self.notificationSettings = notificationSettings
+        self.permissionOnboarding = permissionOnboarding ?? PermissionOnboarding(
+            notificationsNeeded: { notificationSettings.anyEnabled })
         self.wakeSettings = wakeSettings
+        self.loadWakeModels = loadWakeModels
         self.login = login
         self.language = language
         let window = SettingsTextEditingWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 600),
@@ -466,6 +477,15 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
                                                name: .plusCodexLanguageDidChange, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(geminiPermissionChanged),
                                                name: NSApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshNotifications),
+                                               name: NSApplication.didBecomeActiveNotification, object: nil)
+        self.permissionOnboarding.onAuthorizationChange = { [weak self] status, style in
+            guard let self else { return }
+            self.notificationStatus.stringValue = L10n.text("앱의 알림을 받습니다.")
+            self.notificationPermissionToggle?.state = status == .authorized || status == .provisional ? .on : .off
+            self.notificationAlertStyle = style
+            self.configureNotificationSoundDurationPicker()
+        }
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 680, height: 600))
         root.wantsLayer = true
         root.setAdaptiveBackgroundColor(NSColor.windowBackgroundColor)
@@ -639,16 +659,13 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
 
         let searchDefinitions: [(categoryIndex: Int, parentKey: String,
                                  iconName: String, children: [String])] = [
-            (0, "일반", "gearshape", [
-                "언어", "로그인 시 PlusCodex 자동 실행", "Codex 깨우기", "자동으로 깨우기", "깨우기 모델", "깨우기 메시지"
-            ]),
+            (0, "일반", "gearshape", ["언어", "로그인 시 PlusCodex 자동 실행"] + Self.wakeSearchKeys),
             (1, "AI 표시", "sparkles", [
                 "AI 서비스", "사용량 표시", "사용한 양으로 표시하기", "메뉴바 표시 형식"
             ]),
             (2, "알림", "bell", [
-                "알림 설정", "알림 소리", "재생 시간", "음량", "알림 테스트", "테스트 알림을 발송합니다.", "알림 자동 정리", "알림 항목", "작업 알림", "사용량 부족",
-                "사용량 초기화", "업데이트", "승인 요청", "답변 요청", "MCP 확인 요청", "앱 승인 요청", "작업 실패"
-            ]),
+                "알림 설정", "알림 소리", "재생 시간", "음량", "알림 테스트", "테스트 알림을 발송합니다.", "알림 자동 정리", "알림 항목"
+            ] + NotificationKind.allCases.map(\.titleKey)),
             (3, "패치노트", "doc.text", ["업데이트 내역"])
         ]
         var searchRowY: CGFloat = 289
@@ -1090,7 +1107,11 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
             let description = NSTextField(labelWithString: L10n.text(kind.descriptionKey))
             status(description, in: optionCard, y: centerY - 21, width: 350)
             description.font = .systemFont(ofSize: 11)
-            localizedFields.append((field: description, key: kind.descriptionKey))
+            if Self.codexQuotaNotifications.contains(kind) {
+                codexQuotaDescriptions[kind] = description
+            } else {
+                localizedFields.append((field: description, key: kind.descriptionKey))
+            }
 
             let toggle = NSSwitch()
             placeSwitch(toggle, in: optionCard, centerY: centerY)
@@ -1321,6 +1342,7 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
     }
     @objc private func selectPage(_ sender: NSButton) { showPage(sender.tag) }
     @objc private func selectNavigationSearchResult(_ sender: NSButton) {
+        guard !sender.isHidden else { return }
         showPage(sender.tag)
         guard let row = navigationSearchRows.first(where: { $0.button === sender }) else { return }
         if row.titleKey == "메뉴바 표시 형식", let view = menuBarFormatView {
@@ -1375,9 +1397,18 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
             return
         }
 
+        func matchesChild(_ key: String) -> Bool {
+            if codexAPIKeyMode {
+                if Self.wakeSearchKeys.contains(key) || Self.codexQuotaNotifications.contains(where: { $0.titleKey == key }) {
+                    return false
+                }
+                if key == "메뉴바 표시 형식", menuBarFormatView?.isHidden == true { return false }
+            }
+            return L10n.text(key).lowercased().contains(query)
+        }
         var matchingChildren = Set<Int>()
         for row in navigationSearchRows where !row.isParent {
-            if L10n.text(row.titleKey).lowercased().contains(query) {
+            if matchesChild(row.titleKey) {
                 matchingChildren.insert(row.categoryIndex)
             }
         }
@@ -1386,7 +1417,7 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
             let matches = row.isParent
                 ? navigationTitles[row.categoryIndex].lowercased().contains(query)
                     || matchingChildren.contains(row.categoryIndex)
-                : L10n.text(row.titleKey).lowercased().contains(query)
+                : matchesChild(row.titleKey)
             row.button.isHidden = !matches
         }
 
@@ -1442,27 +1473,58 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
         synchronize()
         refreshNotifications()
         window.level = inFullscreenSpace ? .floating : .normal
-        if inFullscreenSpace {
-            // Take input within the existing Space, even when the fullscreen
-            // application keeps its foreground activation.
-            if window.isMiniaturized { window.deminiaturize(nil) }
-            window.orderFrontRegardless()
-            window.makeKey()
+        if !inFullscreenSpace { NSApp.activate() }
+        if window.isMiniaturized {
+            // AppKit can undo earlier ordering while restoring the window.
+            window.deminiaturize(nil)
         } else {
-            showWindow(nil)
-            NSApp.activate()
+            bringSettingsToFront(window)
         }
         scrollNotificationsToTop()
     }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        guard let window, window.isVisible else { return }
+        bringSettingsToFront(window)
+    }
+
+    private func bringSettingsToFront(_ window: NSWindow) {
+        // A nonactivating panel can be key while another app still covers it.
+        // Raise it on explicit presentation without changing the active fullscreen app.
+        window.orderFrontRegardless()
+        window.makeKey()
+    }
+
     func windowDidBecomeKey(_ notification: Notification) { synchronize(); refreshNotifications() }
-    func synchronize() {
-        completeGeminiEnablementIfPermitted()
-        let remainingValues = AIProvider.allCases.map { settings.showRemaining($0) }
-        usageDisplayToggle.state = remainingValues.allSatisfy({ !$0 }) ? .on : .off
-        languagePicker.displayTitle = language.selected == .korean ? L10n.text("한국어") : "English"
-        updateLanguagePickerFrame()
-        wakeToggle.state = wakeSettings.enabled ? .on : .off
-        if let failure = wakeSettings.lastFailure {
+
+    func setCodexAPIKeyMode(_ enabled: Bool) {
+        guard codexAPIKeyMode != enabled else { return }
+        // Block editor callbacks before dismissing controls that can end editing.
+        codexAPIKeyMode = enabled
+        if enabled {
+            if activeSearchKind == .wakeModel {
+                closeSearchPopover()
+                wakeModels.removeAll()
+            }
+            if wakeMessageField.currentEditor() != nil { wakeMessageField.abortEditing() }
+        }
+        wakeMessageField.stringValue = enabled ? "" : wakeSettings.message
+        synchronizeCodexControls()
+        if enabled { menuBarFormatView?.updateQuota(nil, provider: .codex) }
+    }
+
+    private func synchronizeCodexControls() {
+        let unavailable = L10n.text("API 키 모드에서는 사용할 수 없습니다.")
+        wakeToggle.isEnabled = !codexAPIKeyMode
+        wakeToggle.state = !codexAPIKeyMode && wakeSettings.enabled ? .on : .off
+        wakeModelPicker.isEnabled = !codexAPIKeyMode
+        wakeModelPicker.alphaValue = codexAPIKeyMode ? 0.5 : 1
+        wakeMessageField.isEnabled = !codexAPIKeyMode
+        if codexAPIKeyMode {
+            if settings.enabled(.codex) { statuses[.codex]?.stringValue = L10n.text("API 키") }
+            wakeDescription.stringValue = unavailable
+            wakeDescription.setAccessibilityHelp(unavailable)
+        } else if let failure = wakeSettings.lastFailure {
             let next = wakeSettings.nextAttemptAt.map {
                 DateFormatter.localizedString(from: $0, dateStyle: .none, timeStyle: .short)
             } ?? "—"
@@ -1476,6 +1538,24 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
                 : "Uses Codex quota. Creates a replacement chat when reuse is explicitly rejected.")
         }
         configureWakeModelPicker()
+        for kind in Self.codexQuotaNotifications {
+            notificationToggles[kind]?.isEnabled = !codexAPIKeyMode
+            notificationToggles[kind]?.state = !codexAPIKeyMode && notificationSettings.isEnabled(kind) ? .on : .off
+            codexQuotaDescriptions[kind]?.stringValue = codexAPIKeyMode ? unavailable : L10n.text(kind.descriptionKey)
+            notificationToggles[kind]?.setAccessibilityHelp(codexAPIKeyMode ? unavailable : nil)
+        }
+        menuBarFormatView?.synchronize(enabledProviders: Set(AIProvider.allCases.filter {
+            toggles[$0]?.state == .on && ($0 != .codex || !codexAPIKeyMode)
+        }))
+        if let search = navigationSearchField, !search.stringValue.isEmpty { filterNavigation(search) }
+    }
+
+    func synchronize() {
+        completeGeminiEnablementIfPermitted()
+        let remainingValues = AIProvider.allCases.map { settings.showRemaining($0) }
+        usageDisplayToggle.state = remainingValues.allSatisfy({ !$0 }) ? .on : .off
+        languagePicker.displayTitle = language.selected == .korean ? L10n.text("한국어") : "English"
+        updateLanguagePickerFrame()
         updatePickerSelection()
         for provider in AIProvider.allCases {
             let claudeState = provider == .claude ? claudeAvailability() : .availableOrUnknown
@@ -1511,11 +1591,9 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
             }
             if provider == .claude { lastClaudeAvailability = claudeState }
         }
-        menuBarFormatView?.synchronize(enabledProviders: Set(AIProvider.allCases.filter {
-            toggles[$0]?.state == .on
-        }))
+        synchronizeCodexControls()
         loginToggle.state = login.requested ? .on : .off
-        for kind in NotificationKind.allCases {
+        for kind in NotificationKind.allCases where !Self.codexQuotaNotifications.contains(kind) {
             notificationToggles[kind]?.state = notificationSettings.isEnabled(kind) ? .on : .off
         }
         notificationAutoCleanupToggle?.state = notificationSettings.autoCleanupEnabled ? .on : .off
@@ -1553,6 +1631,7 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
         statuses[provider]?.textColor = .secondaryLabelColor
     }
     func updateMenuBarQuota(_ provider: AIProvider, quota: Quota?) {
+        guard provider != .codex || !codexAPIKeyMode else { return }
         menuBarFormatView?.updateQuota(quota, provider: provider)
     }
     private func updateMenuBarFormatLayout() {
@@ -1564,7 +1643,7 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
         scroll.reflectScrolledClipView(scroll.contentView)
     }
     private func configureWakeModelPicker() {
-        wakeModelPicker.displayTitle = "\(wakeSettings.displayName) · Light"
+        wakeModelPicker.displayTitle = codexAPIKeyMode ? "—" : "\(wakeSettings.displayName) · Light"
         guard let parent = wakeModelPicker.superview else { return }
         let width = min(200, wakeModelPicker.preferredWidth)
         wakeModelPicker.frame = NSRect(x: parent.bounds.width - 16 - width,
@@ -1708,6 +1787,7 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
         showSearchPopover(from: sender)
     }
     @objc private func showWakeModelPicker(_ sender: NSButton) {
+        guard !codexAPIKeyMode else { return }
         if searchPopover.isVisible && activeSearchKind == .wakeModel {
             closeSearchPopover()
             return
@@ -1719,10 +1799,10 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
         configureSearchPopover(emptyMessage: "모델을 불러오는 중…")
         showSearchPopover(from: sender)
         let generation = pickerModelGeneration
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let result = Result { try CodexWakeClient.availableModels() }
+        DispatchQueue.global(qos: .utility).async { [weak self, loadWakeModels] in
+            let result = Result { try loadWakeModels() }
             DispatchQueue.main.async {
-                guard let self, self.pickerModelGeneration == generation,
+                guard let self, !self.codexAPIKeyMode, self.pickerModelGeneration == generation,
                       self.activeSearchKind == .wakeModel,
                       self.searchPopover.isVisible else { return }
                 let query = self.pickerSearchField?.stringValue ?? ""
@@ -1841,6 +1921,10 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
         saveWakeMessage(field)
     }
     @objc private func saveWakeMessage(_ sender: NSTextField) {
+        guard !codexAPIKeyMode else {
+            sender.stringValue = ""
+            return
+        }
         if !wakeSettings.setMessage(sender.stringValue) { NSSound.beep() }
         sender.stringValue = wakeSettings.message
     }
@@ -1850,12 +1934,18 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
         synchronize()
     }
     @objc private func selectWakeModel(_ sender: NSButton) {
-        guard wakeModels.indices.contains(sender.tag) else { return }
+        guard !codexAPIKeyMode, activeSearchKind == .wakeModel, searchPopover.isVisible,
+              wakeModels.indices.contains(sender.tag), pickerOptions.indices.contains(sender.tag),
+              pickerOptions[sender.tag] === sender else { return }
         wakeSettings.select(wakeModels[sender.tag])
         closeSearchPopover()
         synchronize()
     }
     @objc private func toggleCodexWake(_ sender: NSSwitch) {
+        guard !codexAPIKeyMode else {
+            sender.state = .off
+            return
+        }
         wakeSettings.setEnabled(sender.state == .on)
         synchronize()
         onWakeSettingsChanged?()
@@ -1873,9 +1963,18 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
               let kind = NotificationKind(rawValue: String(raw.dropFirst("notification-".count))) else {
             return
         }
+        if codexAPIKeyMode && Self.codexQuotaNotifications.contains(kind) {
+            sender.state = .off
+            return
+        }
         let enabled = sender.state == .on
         notificationSettings.setEnabled(enabled, for: kind)
-        if enabled { ensureNotificationPermission() }
+        if enabled {
+            permissionOnboarding.enableNotifications(ifStillEnabled: { [notificationSettings] in
+                notificationSettings.isEnabled(kind)
+                    && (!Self.codexQuotaNotifications.contains(kind) || sender.isEnabled)
+            })
+        }
         synchronize()
     }
     @objc private func toggleNotificationAutoCleanup(_ sender: NSSwitch) {
@@ -1888,35 +1987,10 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
         notificationAutoCleanupToggle?.setAccessibilityHelp(help)
     }
     @objc private func toggleNotificationPermission(_ sender: NSSwitch) {
-        let requestedState = sender.state == .on
-        UNUserNotificationCenter.current().getNotificationSettings { [weak self] state in
-            let allowed = state.authorizationStatus == .authorized || state.authorizationStatus == .provisional
-            DispatchQueue.main.async {
-                guard let self else { return }
-                if requestedState != allowed { self.openNotifications() }
-                self.refreshNotifications()
-            }
-        }
+        permissionOnboarding.setNotificationPermission(sender.state == .on)
     }
-    private func refreshNotifications() {
-        UNUserNotificationCenter.current().getNotificationSettings { [weak self] state in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.notificationStatus.stringValue = L10n.text("앱의 알림을 받습니다.")
-                self.notificationPermissionToggle?.state = state.authorizationStatus == .authorized || state.authorizationStatus == .provisional
-                    ? .on : .off
-                self.notificationAlertStyle = state.alertStyle
-                self.configureNotificationSoundDurationPicker()
-            }
-        }
-    }
-    private func ensureNotificationPermission() {
-        let center = UNUserNotificationCenter.current()
-        center.getNotificationSettings { [weak self] state in
-            guard state.authorizationStatus != .authorized,
-                  state.authorizationStatus != .provisional else { return }
-            DispatchQueue.main.async { self?.openNotifications() }
-        }
+    @objc private func refreshNotifications() {
+        permissionOnboarding.refreshAuthorization()
     }
     private func configureNotificationSoundPicker() {
         guard let picker = notificationSoundPicker else { return }
@@ -2487,10 +2561,7 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
         alert.beginSheetModal(for: window)
     }
     @objc private func openNotifications() {
-        let base = "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
-        let bundleID = Bundle.main.bundleIdentifier ?? ""
-        let url = URL(string: "\(base)?id=\(bundleID)") ?? URL(string: base)!
-        NSWorkspace.shared.open(url)
+        NSWorkspace.shared.open(PermissionOnboarding.notificationSettingsURL())
     }
     @objc private func toggled(_ sender: NSSwitch) {
         guard let raw = sender.identifier?.rawValue, let provider = AIProvider(rawValue: raw) else { return }

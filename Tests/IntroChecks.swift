@@ -4,6 +4,7 @@ import AppKit
 @main struct IntroChecks {
     static func main() {
         _ = NSApplication.shared
+        checkTrackedRecovery()
         for count in 0...2 {
             let delegate = AppDelegate()
             let window = QuotaWindow(usedPercent: 3, windowDurationMins: 300, resetsAt: nil)
@@ -78,5 +79,52 @@ import AppKit
         precondition(CodexStatusIcon.image(size: 18, offline: true)?.size == NSSize(width: 18, height: 18))
         precondition(CodexStatusIcon.image(size: 18, offline: false)?.size == NSSize(width: 18, height: 18))
         print("PASS: offline and missing-Codex overlays, stable height, hidden actions, recovery, equal icon sizes")
+    }
+
+    private static func checkTrackedRecovery() {
+        let delegate = AppDelegate()
+        delegate.testHookRenderForMenu()
+        let menu = delegate.testHookMenu!
+        func check(_ message: String?) {
+            let panel = delegate.testHookDashboardView as! QuotaMenuView
+            let loader = panel.subviews.compactMap { $0 as? QuotaLoadingView }.first
+            precondition(delegate.testHookMenu === menu, "Keep the native menu open during recovery")
+            if let message {
+                precondition(loader?.accessibilityLabel()?.contains(message) == true)
+                precondition(delegate.testHookMenuItemCount == 1)
+            } else {
+                precondition(loader == nil && !panel.showsFailureScreen, "Clear the error without reopening the menu")
+                precondition(panel.accessibilityLabel()?.contains("79%") == true)
+                precondition(delegate.testHookMenuItemCount == 4)
+                precondition(!menu.items.contains { $0.title == "설정" && $0.isHidden })
+            }
+        }
+        delegate.testHookSetFailure("timeout")
+        check("timeout")
+        delegate.testHookSetMenuTracking(true)
+        let short = QuotaWindow(usedPercent: 21, windowDurationMins: 300, resetsAt: nil)
+        delegate.testHookSetQuota(Quota(primary: short, secondary: nil))
+        delegate.testHookSetUpdatedAt(Date())
+        delegate.testHookSetFailure(nil)
+        check(nil)
+        delegate.testHookSetFailure("transient")
+        check(nil)
+        delegate.testHookSetUpdatedAt(Date().addingTimeInterval(-601))
+        delegate.testHookRenderForMenu()
+        check("transient")
+        delegate.testHookSetFailure("new failure")
+        check("new failure")
+        delegate.testHookSetPresentation(offline: true, checking: false)
+        check("네트워크 연결 없음")
+        delegate.testHookSetFailure(nil)
+        delegate.testHookSetPresentation(offline: false, checking: false)
+        check(nil)
+        delegate.testHookSetMissingExecutable(true)
+        check("Codex를 찾을 수 없음")
+        delegate.testHookSetMissingExecutable(false)
+        check(nil)
+        delegate.menuDidClose(menu)
+        check(nil)
+        print("PASS: open menu recovers from timeout, expired usage, offline and missing CLI")
     }
 }

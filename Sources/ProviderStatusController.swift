@@ -2,13 +2,26 @@ import AppKit
 
 /// Owns one additional provider's status item and independent refresh lifecycle.
 final class ProviderStatusController: NSObject, NSMenuDelegate {
+    struct GeminiActivitySource {
+        var running: () -> Bool = {
+            AntigravityConversationReader.bundleIDs.contains {
+                !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty
+            }
+        }
+        var foregroundPID: () -> pid_t? = { AntigravityConversationReader.foregroundPID }
+        var loginRevision: () -> Data? = ExternalUsageClient.antigravityLoginRevision
+        var fetch: () -> (activities: [ThreadActivity], viewedAt: [String: Double])? = ExternalUsageClient.fetchAntigravityTrajectories
+    }
+
     let provider: AIProvider
     private let settings: ProviderSettings
     private let claudeAvailability: () -> ClaudeAvailability.State
     private let grokAvailability: () -> GrokAvailability.State
     private let geminiAvailability: () -> GeminiAvailability.State
     private let geminiAccessibilityGranted: () -> Bool
-    private let fetchUsage: (AIProvider) throws -> QuotaSnapshot
+    private let fetchUsage: (AIProvider) throws -> ExternalUsageClient.FetchResult
+    private let authenticationRevision: (AIProvider) -> Data?
+    private let activitySource: GeminiActivitySource
     private var item: NSStatusItem?
     private let menu = NSMenu()
     private let dashboard = NSMenuItem()
@@ -17,10 +30,11 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
     private var snapshot: QuotaSnapshot?
     private var snapshotAt: Date?
     private var snapshotRevision: Data?
+    private var snapshotLoginRevision: Data?
     private var failure: String?
     private var fetching = false
     private var nextFetch = Date.distantPast
-    private var throttledUntil = Date.distantPast
+    private var throttledUntil: [Data?: Date] = [:]
     private var overlayHeight: CGFloat?
     private var offline = false
     private var checking = false
@@ -30,11 +44,14 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
     private var activityConnected = false
     private var activityMonitoringStarted = false
     private var activityPolling = false
+    private var activityGeneration = 0
+    private var activityLoginRevision: Data?
+    private var activityCredentialRevision: Data?
     private var activityTimer: Timer?
     private var visibleReadConfirmationTimer: Timer?
-    private var completionTracker: CompletionTracker
+    private var completionTracker = CompletionTracker()
     private var attentionTracker = AttentionTracker()
-    private var readReceipts: ThreadActivityReadReceipts
+    private var readReceipts = ThreadActivityReadReceipts()
     private let activityDefaults: UserDefaults
     private var acknowledgedReadTurns: [String: String] = [:]
     private var visibleReadCandidate: (id: String, turn: String, updatedAt: Double, since: Double)?
@@ -49,6 +66,11 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
     var onState: ((String) -> Void)?
     var onQuota: ((Quota?) -> Void)?
     var onVisibilityChange: (() -> Void)?
+    var onActivityUpdate: (() -> Void)?
+    func hasEnabledNotificationOverride(matching scope: String?) -> Bool {
+        activityConnected && settings.enabled(provider)
+            && ThreadNotificationPreferences.shared.hasEnabledOverride(in: activities, matching: scope)
+    }
     var onCompletion: ((ThreadActivity) -> Void)?
     var onFailure: ((ThreadActivity) -> Void)?
     var onAttention: ((ThreadAttentionEvent) -> Void)?
@@ -60,7 +82,9 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
          grokAvailability: @escaping () -> GrokAvailability.State = { GrokAvailability.current() },
          geminiAvailability: @escaping () -> GeminiAvailability.State = { GeminiAvailability.current() },
          geminiAccessibilityGranted: @escaping () -> Bool = { AntigravityConversationReader.hasPermission },
-         fetchUsage: @escaping (AIProvider) throws -> QuotaSnapshot = ExternalUsageClient.fetch,
+         fetchUsage: @escaping (AIProvider) throws -> ExternalUsageClient.FetchResult = ExternalUsageClient.fetch,
+         authenticationRevision: @escaping (AIProvider) -> Data? = ExternalUsageClient.authenticationRevision,
+         activitySource: GeminiActivitySource = GeminiActivitySource(),
          activityDefaults: UserDefaults = .standard) {
         self.provider = provider
         self.settings = settings
@@ -69,9 +93,9 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
         self.geminiAvailability = geminiAvailability
         self.geminiAccessibilityGranted = geminiAccessibilityGranted
         self.fetchUsage = fetchUsage
+        self.authenticationRevision = authenticationRevision
+        self.activitySource = activitySource
         self.activityDefaults = activityDefaults
-        completionTracker = CompletionTracker(defaults: activityDefaults, account: "gemini:local")
-        readReceipts = ThreadActivityReadReceipts(defaults: activityDefaults, account: "gemini:local")
         super.init()
         if provider == .gemini {
             NSWorkspace.shared.notificationCenter.addObserver(self,
@@ -115,7 +139,7 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
 
     @objc private func foregroundApplicationChanged() {
         resetVisibleReadCandidate()
-        guard AntigravityConversationReader.foregroundPID != nil else { return }
+        guard activitySource.foregroundPID() != nil else { return }
         // Reuse the guarded poll: activation must not start overlapping requests.
         pollActivities()
     }
@@ -153,16 +177,28 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
         return activity.isWaitingForApproval
     }
 
-    private func selectActivityAccount(_ email: String?) {
+    private func selectActivityAccount(_ email: String?, loginRevision: Data?, resetSession: Bool = false) {
         guard provider == .gemini else { return }
-        let trimmed = email?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolved = "gemini:" + ((trimmed?.isEmpty == false ? trimmed : nil) ?? "local")
-        guard selectedActivityAccount != resolved else { return }
+        let trimmed = email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let resolved = trimmed.isEmpty ? nil : "gemini:" + trimmed
+        guard resetSession || selectedActivityAccount != resolved || activityLoginRevision != loginRevision else { return }
+        activityGeneration += 1
+        activityLoginRevision = loginRevision
         selectedActivityAccount = resolved
-        completionTracker = CompletionTracker(defaults: activityDefaults, account: resolved)
-        readReceipts = ThreadActivityReadReceipts(defaults: activityDefaults, account: resolved)
+        // An unidentified session must not inherit another account's persistent receipts.
+        if let resolved {
+            completionTracker = CompletionTracker(defaults: activityDefaults, account: resolved)
+            readReceipts = ThreadActivityReadReceipts(defaults: activityDefaults, account: resolved)
+        } else {
+            completionTracker = CompletionTracker()
+            readReceipts = ThreadActivityReadReceipts()
+        }
+        attentionTracker = AttentionTracker()
+        activities.removeAll()
+        activityConnected = false
         acknowledgedReadTurns.removeAll()
         resetVisibleReadCandidate()
+        updateActivityView()
     }
 
     private func updateActivityMonitoring() {
@@ -177,26 +213,17 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
                 RunLoop.main.add(timer, forMode: .eventTracking)
             }
             pollActivities()
-        } else {
-            resetVisibleReadCandidate()
+        } else if activityTimer != nil || activityConnected || !activities.isEmpty || selectedActivityAccount != nil {
             activityTimer?.invalidate()
             activityTimer = nil
-            activityPolling = false
-            if !activities.isEmpty || activityConnected {
-                activities = []
-                activityConnected = false
-                acknowledgedReadTurns.removeAll()
-                updateActivityView()
-            }
+            // The outstanding worker owns activityPolling until it actually finishes.
+            selectActivityAccount(nil, loginRevision: nil, resetSession: true)
         }
     }
 
     private func pollActivities() {
         guard activityMonitoringStarted, provider == .gemini, settings.enabled(.gemini), !activityPolling else { return }
-        let antigravityRunning = AntigravityConversationReader.bundleIDs.contains {
-            !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty
-        }
-        guard antigravityRunning else {
+        guard activitySource.running() else {
             resetVisibleReadCandidate()
             if activityConnected || !activities.isEmpty {
                 activities = []
@@ -207,17 +234,32 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
             return
         }
         activityPolling = true
-        let foregroundPID = AntigravityConversationReader.foregroundPID
+        let generation = settings.generation(.gemini)
+        let accountGeneration = activityGeneration
+        let source = activitySource
+        let foregroundPID = source.foregroundPID()
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let fetched = ExternalUsageClient.fetchAntigravityTrajectories()
+            let login = source.loginRevision()
+            let fetched = source.fetch()
             let visibleID = foregroundPID.flatMap { AntigravityConversationReader.currentConversationID(pid: $0) }
+            let currentLogin = source.loginRevision()
             RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) { [weak self] in
                 guard let self else { return }
                 self.activityPolling = false
                 guard self.activityMonitoringStarted, self.settings.enabled(.gemini) else { return }
+                guard self.settings.generation(.gemini) == generation, self.activityGeneration == accountGeneration else {
+                    self.pollActivities()
+                    return
+                }
+                if login != currentLogin || currentLogin != self.activityLoginRevision {
+                    self.selectActivityAccount(nil, loginRevision: currentLogin)
+                    self.nextFetch = .distantPast
+                    self.refresh()
+                    return
+                }
                 if let fetched {
                     let stillVisible = foregroundPID != nil
-                        && AntigravityConversationReader.foregroundPID == foregroundPID
+                        && source.foregroundPID() == foregroundPID
                     self.applyPolledActivities(fetched.activities, viewedAt: fetched.viewedAt, connected: true,
                         visibleConversationID: stillVisible ? visibleID : nil)
                 } else if self.activityConnected {
@@ -259,6 +301,7 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
         let attentionEvents = attentionTracker.update(rows, connected: connected)
         activities = rows
         activityConnected = connected
+        if connected && !rows.isEmpty { onActivityUpdate?() }
         var completedAny = false
         for result in turnResults {
             switch result.kind {
@@ -292,7 +335,7 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
         scheduleVisibleReadConfirmation(observedAt: observedAt)
         updateActivityView()
         if completedAny {
-            nextFetch = throttledUntil
+            nextFetch = .distantPast
             refresh()
         }
     }
@@ -307,7 +350,7 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
         let enabled = settings.enabled(provider)
         // An explicit retry may clear an expired delay, but must not bypass
         // a server-provided Retry-After window.
-        if enabled && !previouslyEnabled { nextFetch = throttledUntil }
+        if enabled && !previouslyEnabled { nextFetch = .distantPast }
         previouslyEnabled = enabled
         if provider == .claude {
             let availability = claudeAvailability()
@@ -377,7 +420,7 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
             snapshot = nil
             snapshotAt = nil
             failure = nil
-            nextFetch = throttledUntil
+            nextFetch = .distantPast
             onState?(L10n.text("메뉴바에서 꺼짐"))
         }
     }
@@ -399,7 +442,7 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
         self.checking = checking
         render(allowingTrackedUpdateTransition: menuTracking && wasChecking != checking)
         if reconnected {
-            nextFetch = throttledUntil
+            nextFetch = .distantPast
             refresh()
         }
     }
@@ -411,28 +454,70 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
             return
         }
         fetching = true
-        onState?(L10n.text("사용량 확인 중"))
-        render()
+        throttledUntil = throttledUntil.filter { $0.value > Date() }
+        let deadlines = throttledUntil
+        if deadlines.isEmpty {
+            onState?(L10n.text("사용량 확인 중"))
+            render()
+        }
         let provider = self.provider
         let fetchUsage = self.fetchUsage
+        let authenticationRevision = self.authenticationRevision
+        let loginRevision = activitySource.loginRevision
         let generation = settings.generation(provider)
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let revision = ExternalUsageClient.authenticationRevision(provider)
-            let result = Result { try fetchUsage(provider) }
-            let unchanged = revision == ExternalUsageClient.authenticationRevision(provider)
+            let revision = authenticationRevision(provider)
+            let login = provider == .gemini ? loginRevision() : nil
+            let delayed = deadlines[revision].map { $0 > Date() } ?? false
+            let result = delayed ? nil : Result { try fetchUsage(provider) }
+            let currentRevision = delayed ? revision : authenticationRevision(provider)
+            let unchanged = revision == currentRevision
+            let currentLogin = provider == .gemini && !delayed ? loginRevision() : login
             RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) { [weak self] in
                 guard let self else { return }
                 self.fetching = false
+                // A settings change invalidates the presentation, not the server's
+                // deadline. Never transfer that deadline to a different credential.
+                if unchanged, let result {
+                    switch result {
+                    case .success(let usage):
+                        if let date = usage.throttledUntil { self.throttledUntil[revision] = date }
+                    case .failure(UsageFailure.throttled(let date)):
+                        self.throttledUntil[revision] = date
+                    default: break
+                    }
+                }
                 guard self.settings.enabled(provider) else { return }
-                guard unchanged, self.settings.generation(provider) == generation else {
+                if provider == .gemini {
+                    // CLI credentials can invalidate an anonymous session, but can
+                    // never name or replace a verified Antigravity account.
+                    let anonymousChange = self.selectedActivityAccount == nil && self.activityCredentialRevision != currentRevision
+                    self.activityCredentialRevision = currentRevision
+                    if anonymousChange || self.activityLoginRevision != currentLogin {
+                        self.selectActivityAccount(nil, loginRevision: currentLogin, resetSession: true)
+                    }
+                }
+                guard unchanged, login == currentLogin, self.settings.generation(provider) == generation else {
                     self.snapshot = nil
+                    self.snapshotAt = nil
                     self.failure = nil
-                    self.nextFetch = self.throttledUntil
+                    self.nextFetch = .distantPast
                     self.refresh()
                     return
                 }
+                guard let result else {
+                    if self.snapshotRevision != revision || self.snapshotLoginRevision != login {
+                        self.snapshot = nil
+                        self.snapshotAt = nil
+                        self.onQuota?(nil)
+                    }
+                    if self.snapshot == nil && self.failure == nil { self.onState?(L10n.text("다음 사용량 조회 대기 중")) }
+                    self.render()
+                    return
+                }
                 switch result {
-                case .success(let snapshot):
+                case .success(let usage):
+                    let snapshot = usage.snapshot
                     if provider == .grok {
                         guard self.grokAvailability() == .readyToCheck else {
                             self.settings.setEnabled(false, for: provider)
@@ -445,11 +530,12 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
                             return
                         }
                     }
-                    self.selectActivityAccount(snapshot.account?.email)
+                    self.selectActivityAccount(usage.activityEmail, loginRevision: login)
                     self.snapshot = snapshot
                     self.onQuota?(snapshot.quota)
                     self.snapshotAt = Date()
                     self.snapshotRevision = revision
+                    self.snapshotLoginRevision = login
                     self.failure = nil
                     self.nextFetch = Date().addingTimeInterval(provider == .claude ? 300 : 60)
                     if provider == .grok { self.settings.setGrokUsageVerified(true) }
@@ -457,13 +543,11 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
                         ? L10n.text("Claude Desktop 연결됨 · 사용량 수치 미제공")
                         : snapshot.account?.email ?? L10n.text("연결됨 · 사용량 조회 완료"))
                 case .failure(let error):
-                    if case UsageFailure.throttled(let date) = error { self.throttledUntil = date }
                     let noSubscriptionUsage = (error as? UsageFailure).map {
                         if case .subscriptionUsageUnavailable = $0 { return true }
                         return false
                     } ?? false
                     if provider == .grok && noSubscriptionUsage {
-                        if case UsageFailure.throttled(let date) = error { self.nextFetch = date }
                         self.settings.setEnabled(false, for: provider)
                         self.onState?(error.localizedDescription)
                         return
@@ -476,13 +560,14 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
                     default: invalidCredentials = false
                     }
                     // Only a confirmed unchanged credential revision may retain old usage.
-                    if invalidCredentials || revision == nil || revision != self.snapshotRevision
+                    if invalidCredentials || (revision == nil && login == nil)
+                        || revision != self.snapshotRevision || login != self.snapshotLoginRevision
                         || !QuotaMenuView.canShowPreviousUsage(self.snapshot?.quota, updatedAt: self.snapshotAt) {
                         self.snapshot = nil
                         self.onQuota?(nil)
                         self.snapshotAt = nil
                     }
-                    if case UsageFailure.throttled(let date) = error { self.nextFetch = date }
+                    if case UsageFailure.throttled = error { self.nextFetch = .distantPast }
                     else { self.nextFetch = Date().addingTimeInterval(provider == .claude ? 300 : 60) }
                     self.onState?(error.localizedDescription)
                 }
@@ -519,17 +604,16 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
         let usageAccessibility = provider.name + percent
         item?.button?.setAccessibilityLabel(unavailable ? provider.name + " " + unavailableTitle
             : showingPreviousUsage ? L10n.text("이전 조회") + " · " + usageAccessibility : usageAccessibility)
-        // Keep the existing menu view stable until AppKit ends popup tracking.
-        let finishedIntro = menuTracking && (dashboard.view as? QuotaMenuView)?.intro == true && !fetching
-        if menuTracking && !allowingTrackedUpdateTransition && !finishedIntro {
-            if let panel = dashboard.view as? QuotaMenuView {
-                panel.update(quota: snapshot?.quota, account: snapshot?.account,
-                             updatedAt: snapshotAt, failure: failure, preserveHeight: true)
-            }
+        let overlay = unavailable || checking
+        let intro = fetching && snapshot == nil && !overlay
+        if menuTracking && !allowingTrackedUpdateTransition,
+           let panel = dashboard.view as? QuotaMenuView, !panel.intro || intro,
+           panel.matchesStatus(offline: offline, failureScreen: failure != nil && !showingPreviousUsage, failure: failure) {
+            panel.update(quota: snapshot?.quota, account: snapshot?.account,
+                         updatedAt: snapshotAt, failure: failure, preserveHeight: true)
             updateActivityView()
             return
         }
-        let overlay = unavailable || checking
         if overlay, overlayHeight == nil, let view = dashboard.view {
             let probe = NSMenu()
             let row = NSMenuItem()
@@ -538,7 +622,6 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
             overlayHeight = menu.size.height - (probe.size.height - view.frame.height)
         }
         if !overlay { overlayHeight = nil }
-        let intro = fetching && snapshot == nil && !overlay
         // Reuse ordinary usage panels across polling and menu opens. Rebuild
         // state screens so their immutable captions and layout stay correct.
         if !overlay, !intro, let panel = dashboard.view as? QuotaMenuView,
@@ -668,6 +751,8 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
     var testHookMenu: NSMenu { menu }
     var testHookContextMenu: NSMenu { contextMenu() }
     var testHookHasStatusItem: Bool { item != nil }
+    var testHookFetching: Bool { fetching }
+    var testHookActivityPolling: Bool { activityPolling }
     var testHookStatusItemVisible: Bool { hasVisibleStatusItem }
     var testHookActivityItem: NSMenuItem { activityItem }
     var testHookReadConfirmationDelay: TimeInterval? { visibleReadConfirmationTimer?.fireDate.timeIntervalSinceNow }

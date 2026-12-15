@@ -26,6 +26,13 @@ enum UsageFailure: LocalizedError {
 /// Read-only adapters informed by Orca's rate-limit fetchers (MIT, see Resources/Orca-LICENSE).
 /// Credentials remain in memory and are sent only to the provider's fixed HTTPS endpoint.
 enum ExternalUsageClient {
+    struct FetchResult {
+        let snapshot: QuotaSnapshot
+        var throttledUntil: Date? = nil
+        // Only Antigravity can identify the owner of its conversations.
+        var activityEmail: String? = nil
+    }
+
     /// An in-memory fingerprint only; never persist or log credentials.
     static func authenticationRevision(_ provider: AIProvider) -> Data? {
         let data: Data?
@@ -39,19 +46,20 @@ enum ExternalUsageClient {
                 ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".grok")
             data = try? Data(contentsOf: home.appendingPathComponent("auth.json"))
         case .gemini:
-            data = geminiAuthenticationFingerprint()
+            // Gemini CLI and Antigravity can be signed into different accounts.
+            data = try? Data(contentsOf: GeminiAvailability.geminiDirectory().appendingPathComponent("oauth_creds.json"))
         case .codex:
             data = nil
         }
         return data.map { Data(SHA256.hash(data: $0)) }
     }
 
-    static func fetch(_ provider: AIProvider) throws -> QuotaSnapshot {
+    static func fetch(_ provider: AIProvider) throws -> FetchResult {
         switch provider {
         case .claude: return try claude()
-        case .grok: return try grok()
+        case .grok: return FetchResult(snapshot: try grok())
         case .gemini: return try gemini()
-        case .codex: return try QuotaClient.fetchSnapshot()
+        case .codex: return FetchResult(snapshot: try QuotaClient.fetchSnapshot())
         }
     }
 
@@ -131,9 +139,9 @@ enum ExternalUsageClient {
     }
 
     static func recoveringClaude(oauth: () throws -> QuotaSnapshot, cli: () throws -> Quota,
-                                 desktop: () -> QuotaSnapshot? = { nil }) throws -> QuotaSnapshot {
+                                 desktop: () -> QuotaSnapshot? = { nil }) throws -> FetchResult {
         var cliBlockedByScope: UsageFailure?
-        do { return try oauth() }
+        do { return FetchResult(snapshot: try oauth()) }
         catch let error as UsageFailure {
             switch error {
             case .authentication, .credentialsUnavailable, .server: break
@@ -141,17 +149,24 @@ enum ExternalUsageClient {
             default: throw error
             }
         }
-        if let cached = desktop() { return cached }
+        if let cached = desktop() { return FetchResult(snapshot: cached) }
         if let cliBlockedByScope { throw cliBlockedByScope }
         let result = Result { try cli() }
         // Honor throttling; a second route must not bypass the server's cooldown.
         if case .failure(UsageFailure.throttled(let date)) = result { throw UsageFailure.throttled(date) }
         // Claude itself may rotate credentials during startup. Never write tokens ourselves.
-        if let refreshed = try? oauth() { return refreshed }
-        return QuotaSnapshot(quota: try result.get(), account: nil)
+        do { return FetchResult(snapshot: try oauth()) }
+        catch UsageFailure.throttled(let date) {
+            guard case .success(let quota) = result, !quota.windows.isEmpty else {
+                throw UsageFailure.throttled(date)
+            }
+            return FetchResult(snapshot: QuotaSnapshot(quota: quota, account: nil), throttledUntil: date)
+        } catch {
+            return FetchResult(snapshot: QuotaSnapshot(quota: try result.get(), account: nil))
+        }
     }
 
-    private static func claude() throws -> QuotaSnapshot {
+    private static func claude() throws -> FetchResult {
         try recoveringClaude(oauth: claudeOAuth, cli: ClaudeCLIUsage.fetch,
                              desktop: ClaudeDesktopUsage.fetch)
     }
@@ -238,22 +253,6 @@ enum ExternalUsageClient {
         let config = data["config"] as? [String: Any] ?? data
         return QuotaSnapshot(quota: quota, account: CodexAccount(email: session["email"] as? String,
             planType: config["subscriptionTier"] as? String))
-    }
-
-    private static func geminiAuthenticationFingerprint() -> Data? {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let geminiDir = GeminiAvailability.geminiDirectory(home: home)
-        var combined = Data()
-        if let creds = try? Data(contentsOf: geminiDir.appendingPathComponent("oauth_creds.json")) {
-            combined.append(creds)
-        }
-        let appStorage = home.appendingPathComponent("Library/Application Support/Antigravity/app_storage.json")
-        if let storageData = try? Data(contentsOf: appStorage),
-           let root = try? JSONSerialization.jsonObject(with: storageData) as? [String: Any],
-           let username = root["jetski.onboarding.lastLoginUsername"] as? String {
-            combined.append(Data(username.utf8))
-        }
-        return combined.isEmpty ? nil : combined
     }
 
     static func parseAntigravitySummary(_ data: [String: Any], userStatus: [String: Any]? = nil) -> QuotaSnapshot? {
@@ -406,12 +405,20 @@ enum ExternalUsageClient {
         return QuotaSnapshot(quota: quota(windows), account: account)
     }
 
-    private static func gemini() throws -> QuotaSnapshot {
-        if let localSnapshot = try? fetchAntigravityLocalServer() {
-            return localSnapshot
+    // Optional discovery must never turn a rate limit into another request or a login prompt.
+    private static func optionalGeminiResponse<T>(_ request: () throws -> T) throws -> T? {
+        do { return try request() }
+        catch UsageFailure.throttled(let date) { throw UsageFailure.throttled(date) }
+        catch { return nil }
+    }
+
+    static func gemini(local: () throws -> QuotaSnapshot = fetchAntigravityLocalServer,
+                       cli: () throws -> QuotaSnapshot = fetchGeminiCLIOAuth) throws -> FetchResult {
+        if let localSnapshot = try optionalGeminiResponse(local) {
+            return FetchResult(snapshot: localSnapshot, activityEmail: localSnapshot.account?.email)
         }
-        if let cliSnapshot = try? fetchGeminiCLIOAuth() {
-            return cliSnapshot
+        if let cliSnapshot = try optionalGeminiResponse(cli) {
+            return FetchResult(snapshot: cliSnapshot)
         }
         let dir = GeminiAvailability.geminiDirectory()
         if let settingsData = try? Data(contentsOf: dir.appendingPathComponent("settings.json")),
@@ -670,8 +677,15 @@ enum ExternalUsageClient {
     private static func fetchGeminiCLIOAuth() throws -> QuotaSnapshot {
         let dir = GeminiAvailability.geminiDirectory()
         guard let data = try? Data(contentsOf: dir.appendingPathComponent("oauth_creds.json")),
-              let creds = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let token = (creds["access_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let creds = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw UsageFailure.credentialsUnavailable
+        }
+        return try geminiCLI(credentials: creds, post: postJSON)
+    }
+
+    static func geminiCLI(credentials creds: [String: Any],
+                          post: (String, [String: String], [String: Any]) throws -> [String: Any]) throws -> QuotaSnapshot {
+        guard let token = (creds["access_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !token.isEmpty else {
             throw UsageFailure.credentialsUnavailable
         }
@@ -682,8 +696,9 @@ enum ExternalUsageClient {
         let loadBody: [String: Any] = [
             "metadata": ["ideType": "GEMINI_CLI", "pluginType": "GEMINI"]
         ]
-        let loadResponse = try? postJSON("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
-                                         headers: headers, body: loadBody)
+        let loadResponse = try optionalGeminiResponse {
+            try post("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist", headers, loadBody)
+        }
         var projectId: String?
         if let project = loadResponse?["cloudaicompanionProject"] as? String, !project.isEmpty {
             projectId = project
@@ -700,13 +715,11 @@ enum ExternalUsageClient {
         default: planType = nil
         }
         let email = extractEmailFromJWT(creds["id_token"] as? String)
-            ?? extractLastAntigravityEmail()
         let account = (email != nil || planType != nil) ? CodexAccount(email: email, planType: planType) : nil
 
         var quotaBody: [String: Any] = [:]
         if let projectId, !projectId.isEmpty { quotaBody["project"] = projectId }
-        let quotaResponse = try postJSON("https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota",
-                                         headers: headers, body: quotaBody)
+        let quotaResponse = try post("https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota", headers, quotaBody)
         guard let snapshot = parseGeminiCLIQuota(quotaResponse, account: account) else {
             throw UsageFailure.subscriptionUsageUnavailable
         }
@@ -729,7 +742,8 @@ enum ExternalUsageClient {
         return email
     }
 
-    private static func extractLastAntigravityEmail() -> String? {
+    // A previous login is a change signal, not proof of the current account.
+    static func antigravityLoginRevision() -> Data? {
         let appStorage = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Antigravity/app_storage.json")
         guard let data = try? Data(contentsOf: appStorage),
@@ -737,7 +751,7 @@ enum ExternalUsageClient {
               let email = (root["jetski.onboarding.lastLoginUsername"] as? String)?
                   .trimmingCharacters(in: .whitespacesAndNewlines),
               !email.isEmpty else { return nil }
-        return email
+        return Data(SHA256.hash(data: Data(email.lowercased().utf8)))
     }
 
     private static func postJSON(_ address: String, headers: [String: String], body: [String: Any]) throws -> [String: Any] {

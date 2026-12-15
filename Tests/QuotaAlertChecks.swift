@@ -40,6 +40,21 @@ import Foundation
         precondition(migrated.update(quota(91, reset: 3000), account: "a", now: now).isEmpty, "Keep v1.0.0 history")
         precondition(tracker.update(Quota(primary: nil, secondary: nil), account: "a", now: now).isEmpty)
         precondition(tracker.update(quota(.nan), account: "a", now: now).isEmpty)
+        var separate = QuotaAlertTracker()
+        for expired in [1099.0, 1100, .nan, .infinity] {
+            precondition(separate.update(quota(95, reset: expired), account: "a", now: now).isEmpty)
+        }
+        let partlyExpired = quota(95, reset: 1099, weekly: 95)
+        precondition(separate.update(partlyExpired, account: "a", now: now).map(\.label) == ["주간"])
+        let current = quota(95, reset: 3000)
+        precondition(separate.update(current, account: "a", now: now).count == 1)
+        precondition(separate.update(current, account: "a", now: now, workspace: "first").isEmpty,
+                     "An upgrade should keep the one matching legacy alert")
+        precondition(separate.update(current, account: "a", now: now, workspace: "second").count == 1)
+        separate = try JSONDecoder().decode(QuotaAlertTracker.self, from: JSONEncoder().encode(separate))
+        for workspace in ["first", "second"] {
+            precondition(separate.update(current, account: "a", now: now, workspace: workspace).isEmpty)
+        }
         print("PASS: thresholds, timestamp drift, jitter, identity failure, persistence, migration, reset, recovery, retry")
     }
 }

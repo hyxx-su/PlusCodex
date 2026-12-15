@@ -168,11 +168,18 @@ final class MenuBarFormatSettingsView: NSView, NSTextFieldDelegate, NSPopoverDel
     func synchronize(enabledProviders: Set<AIProvider>? = nil) {
         let visible = AIProvider.allCases.filter { enabledProviders?.contains($0) ?? settings.enabled($0) }
         if visible != visibleProviders {
+            let hidingCodex = visibleProviders.contains(.codex) && !visible.contains(.codex)
+            visibleProviders = visible
+            if hidingCodex {
+                // A field editor or tracked preset menu can outlive the row during an account switch.
+                if let field = fields[.codex], field.currentEditor() != nil { field.abortEditing() }
+                presetPickers[.codex]?.menu?.cancelTracking()
+                fields[.codex]?.stringValue = settings.menuBarFormat(.codex)
+            }
             pendingHelpOpen?.cancel()
             pendingHelpClose?.cancel()
             hoveredHelpButton = nil
             helpPopover?.close()
-            visibleProviders = visible
         }
         let cardHeight = CGFloat(visible.count) * 108
         let height: CGFloat = visible.isEmpty ? 0 : cardHeight + 36
@@ -224,7 +231,8 @@ final class MenuBarFormatSettingsView: NSView, NSTextFieldDelegate, NSPopoverDel
     }
 
     @objc private func showHelp(_ sender: NSButton) {
-        guard AIProvider.allCases.indices.contains(sender.tag) else { return }
+        guard AIProvider.allCases.indices.contains(sender.tag),
+              visibleProviders.contains(AIProvider.allCases[sender.tag]) else { return }
         if helpPopover?.isShown == true, helpAnchor === sender { return }
         pendingHelpClose?.cancel()
         helpPopover?.close()
@@ -301,7 +309,8 @@ final class MenuBarFormatSettingsView: NSView, NSTextFieldDelegate, NSPopoverDel
 
     func controlTextDidChange(_ notification: Notification) {
         guard let field = notification.object as? NSTextField,
-              let provider = fields.first(where: { $0.value === field })?.key else { return }
+              let provider = fields.first(where: { $0.value === field })?.key,
+              visibleProviders.contains(provider) else { return }
         refreshPreview(provider)
         settings.setMenuBarFormat(field.stringValue, for: provider)
     }
@@ -317,6 +326,7 @@ final class MenuBarFormatSettingsView: NSView, NSTextFieldDelegate, NSPopoverDel
     private func setFormat(_ value: String, tag: Int) {
         guard AIProvider.allCases.indices.contains(tag) else { return }
         let provider = AIProvider.allCases[tag]
+        guard visibleProviders.contains(provider) else { return }
         window?.makeFirstResponder(nil)
         fields[provider]?.stringValue = value
         settings.setMenuBarFormat(value, for: provider)

@@ -44,12 +44,14 @@ final class CodexWakeScheduler {
     private let settings: CodexWakeSettings
     private var inFlight = false
     private var hasApplicableWindow = true
+    // Suspend an outstanding submission without changing saved ChatGPT preferences.
+    var apiKeyMode = false
 
     init(settings: CodexWakeSettings) { self.settings = settings }
 
-    /// `quotaFetchedAt` is supplied only by a completed rate-limit read. Timer
-    /// ticks may plan a wake, but must never submit using cached usage data.
-    func tick(quota: Quota?, offline: Bool, quotaFetchedAt: Date? = nil, now: Date = Date()) {
+    /// The app supplies a verified rate-limit read, never the cached menu value.
+    func tick(quota: Quota, offline: Bool, quotaFetchedAt: Date, now: Date = Date()) {
+        guard !apiKeyMode, QuotaSnapshot.isFresh(requestStartedAt: quotaFetchedAt, now: now) else { return }
         reconcileWindow(quota: quota, fetchedAt: quotaFetchedAt, now: now)
         guard settings.enabled, !offline, !inFlight else { return }
         guard let cycle = prepareAttempt(quota: quota, offline: offline,
@@ -78,7 +80,8 @@ final class CodexWakeScheduler {
                                               shouldProceed: {
                                                   guard CodexAuthRevision.current() == authRevision else { return false }
                                                   return DispatchQueue.main.sync {
-                                                      self?.settings.enabled == true && self?.settings.accountIdentity == accountIdentity
+                                                      self?.apiKeyMode == false && self?.settings.enabled == true
+                                                          && self?.settings.accountIdentity == accountIdentity
                                                           && self?.hasApplicableWindow == true
                                                   }
                                               },

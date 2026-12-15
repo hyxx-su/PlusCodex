@@ -185,10 +185,11 @@ final class ThreadActivityButton: NSButton {
         let notificationAppearanceChanged = notificationButton.state != notificationState
             || !notificationButton.rowColor.isEqual(rowColor)
             || notificationButton.isEnabled != canToggleNotification
+        let shimmerChanged = Self.shouldShimmer(previous) != Self.shouldShimmer(activity)
         let presentationChanged = previous.title != activity.title
             || previous.statusLabel != activity.statusLabel
             || previous.isRunning != activity.isRunning
-            || previous.stateConfirmed != activity.stateConfirmed
+            || shimmerChanged
         self.activity = activity
         if notificationAppearanceChanged {
             notificationButton.isEnabled = canToggleNotification
@@ -204,14 +205,16 @@ final class ThreadActivityButton: NSButton {
         setAccessibilityLabel("\(activity.statusLabel), \(activity.title)")
         needsLayout = true
         needsDisplay = true
-        if previous.isRunning != activity.isRunning || previous.stateConfirmed != activity.stateConfirmed {
-            updateShimmer()
-        }
+        if shimmerChanged { updateShimmer() }
+    }
+
+    private static func shouldShimmer(_ activity: ThreadActivity) -> Bool {
+        activity.isRunning && (activity.stateConfirmed || activity.isQuietHistoryTurn)
     }
 
     private func updateShimmer() {
         shimmerOverlay.gradient.removeAllAnimations()
-        shimmerOverlay.isHidden = !activity.stateConfirmed || !activity.isRunning || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        shimmerOverlay.isHidden = !Self.shouldShimmer(activity) || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         guard window != nil, !shimmerOverlay.isHidden else { return }
         let animation = CABasicAnimation(keyPath: "locations")
         animation.fromValue = [-0.35, -0.18, 0]
@@ -293,6 +296,9 @@ final class ThreadActivityButton: NSButton {
     var testHookHovered: Bool { isHovered }
     var testHookShimmerIconBounds: CGRect { shimmerOverlay.iconBounds }
     var testHookShimmerFrame: NSRect { shimmerOverlay.frame }
+    var testHookShimmerAnimating: Bool {
+        !shimmerOverlay.isHidden && shimmerOverlay.gradient.animation(forKey: "thinking") != nil
+    }
     func testHookSetHovered(_ value: Bool) { isHovered = value }
 }
 

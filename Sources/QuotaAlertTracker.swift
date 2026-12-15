@@ -17,15 +17,24 @@ struct QuotaAlertTracker: Codable {
     }
     private var states: [String: State] = [:]
 
-    mutating func update(_ quota: Quota, account: String?, now: Date = Date(), planType: String? = nil) -> [Alert] {
+    mutating func update(_ quota: Quota, account: String?, now: Date = Date(), planType: String? = nil,
+                         workspace: String? = nil) -> [Alert] {
         // An optional account/read timeout is not a new account. Defer until identified.
         guard let account = account?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !account.isEmpty else { return [] }
+        let scope = ThreadRecordScope.quotaAccount(account, workspace: workspace)
         var alerts: [Alert] = []
         for (name, window) in [("primary", quota.primary), ("secondary", quota.secondary)] {
-            guard let window, window.usedPercent.isFinite else { continue }
-            let key = account + ":" + name
-            let reset = window.resetsAt.flatMap { $0.isFinite ? $0 : nil }
+            guard let window, window.usedPercent.isFinite, (0...100).contains(window.usedPercent) else { continue }
+            let reset = window.resetsAt
+            if let reset, !reset.isFinite || reset <= now.timeIntervalSince1970 { continue }
+            let key = scope + ":" + name
+            // Carry an email-only alert forward once, and only for the same
+            // reset cycle. Other workspaces keep independent delivery levels.
+            let emailKey = account + ":" + name
+            if workspace != nil, states[key] == nil, let reset, states[emailKey]?.reset == reset {
+                states[key] = states.removeValue(forKey: emailKey)
+            }
             // Carry forward v1.0.0's anonymous state instead of alerting again on login recovery.
             let legacy = states.removeValue(forKey: "local-codex:" + name)
             var state = states[key] ?? legacy ?? State(reset: reset, level: 0)

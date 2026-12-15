@@ -19,7 +19,8 @@ struct CodexWakeModel: Decodable, Equatable {
     }
 
     static func availableForWake(_ models: [CodexWakeModel], account: CodexWakeAccount) -> [CodexWakeModel] {
-        models.filter { model in
+        guard account.supportsWake else { return [] }
+        return models.filter { model in
             model.hidden != true && model.wakeEffort != nil
                 && (!account.lunaOnly || model.id == "gpt-6-luna")
         }
@@ -29,6 +30,8 @@ struct CodexWakeModel: Decodable, Equatable {
 struct CodexWakeAccount: Equatable {
     let type: String
     let planType: String?
+
+    var supportsWake: Bool { type != "apiKey" }
 
     var lunaOnly: Bool {
         guard type == "chatgpt" else { return false }
@@ -183,9 +186,21 @@ final class CodexWakeSettings {
         defaults.set(effort, forKey: Key.effort)
     }
 
-    func selectAccount(_ identity: String) {
-        defaults.set(identity, forKey: Key.account)
-        defaults.set(true, forKey: scoped("migrated"))
+    func selectAccount(_ identity: String, workspace: String? = nil) {
+        let selected = ThreadRecordScope.quotaAccount(identity, workspace: workspace)
+        guard accountIdentity != selected else { return }
+        let migrated = scoped("migrated", account: selected)
+        if workspace != nil, !defaults.bool(forKey: migrated) {
+            // Keep the older build's duplicate-send safeguards. A pending
+            // deadline or a zero reading has no verified workspace owner.
+            for key in [Key.lastAttemptAt, Key.completedResetAt, Key.nextAttemptAt, "codexWake.hasObservedUsage"] {
+                if let value = defaults.object(forKey: scoped(key, account: identity)) {
+                    defaults.set(value, forKey: scoped(key, account: selected))
+                }
+            }
+        }
+        defaults.set(true, forKey: migrated)
+        defaults.set(selected, forKey: Key.account)
     }
 
     /// Drop obsolete deadlines, not the shared chat or successful-send history.
