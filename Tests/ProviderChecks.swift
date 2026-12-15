@@ -13,7 +13,7 @@ import AppKit
         }
         if CommandLine.arguments.contains("--gemini-availability-probe") {
             print("Gemini availability: \(GeminiAvailability.current())")
-            if let snapshot = try? ExternalUsageClient.fetch(.gemini) {
+            if let snapshot = try? ExternalUsageClient.fetch(.gemini).snapshot {
                 print("Gemini account: \(snapshot.account?.email ?? "nil") (\(snapshot.account?.planType ?? "nil"))")
                 for window in snapshot.quota.windows {
                     print("Gemini window: \(window.label) remaining=\(window.remaining)%")
@@ -113,7 +113,9 @@ import AppKit
         precondition(claude.windows.map(\.label) == ["5시간", "주간", "Sonnet 주간"])
         settings.setEnabled(true, for: .claude)
         let emptyController = ProviderStatusController(provider: .claude, settings: settings,
-            claudeAvailability: { .availableOrUnknown })
+            claudeAvailability: { .availableOrUnknown },
+            fetchUsage: { _ in .init(snapshot: QuotaSnapshot(quota: claude, account: nil)) },
+            authenticationRevision: { _ in Data([1]) })
         var visibilityChanges = 0
         emptyController.onVisibilityChange = { visibilityChanges += 1 }
         emptyController.testHookPresentation(quota: Quota(primary: nil, secondary: nil),
@@ -154,7 +156,7 @@ import AppKit
             while !condition() && Date() < deadline {
                 _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
             }
-            precondition(condition(), "Grok usage validation did not finish")
+            precondition(condition(), "Provider usage validation did not finish")
         }
         let validationDefaultsSuite = "PlusCodex.GrokValidation.\(UUID().uuidString)"
         let validationDefaults = UserDefaults(suiteName: validationDefaultsSuite)!
@@ -164,7 +166,8 @@ import AppKit
             account: CodexAccount(email: nil, planType: "SuperGrok"))
         validationSettings.setEnabled(true, for: .grok)
         let paidController = ProviderStatusController(provider: .grok, settings: validationSettings,
-            grokAvailability: { .readyToCheck }, fetchUsage: { _ in paidSnapshot })
+            grokAvailability: { .readyToCheck }, fetchUsage: { _ in .init(snapshot: paidSnapshot) },
+            authenticationRevision: { _ in Data([1]) })
         paidController.synchronize()
         precondition(!paidController.testHookHasStatusItem)
         waitFor { validationSettings.grokUsageVerified }
@@ -176,8 +179,8 @@ import AppKit
         validationSettings.setEnabled(true, for: .grok)
         let freeController = ProviderStatusController(provider: .grok, settings: validationSettings,
             grokAvailability: { .readyToCheck }, fetchUsage: { _ in
-                QuotaSnapshot(quota: weekly, account: CodexAccount(email: nil, planType: "free"))
-            })
+                .init(snapshot: QuotaSnapshot(quota: weekly, account: CodexAccount(email: nil, planType: "free")))
+            }, authenticationRevision: { _ in Data([1]) })
         freeController.synchronize()
         waitFor { !validationSettings.enabled(.grok) }
         precondition(!validationSettings.grokUsageVerified && !freeController.testHookHasStatusItem)
@@ -186,7 +189,7 @@ import AppKit
         let emptyUsageController = ProviderStatusController(provider: .grok, settings: validationSettings,
             grokAvailability: { .readyToCheck }, fetchUsage: { _ in
                 throw UsageFailure.subscriptionUsageUnavailable
-            })
+            }, authenticationRevision: { _ in Data([1]) })
         emptyUsageController.synchronize()
         waitFor { !validationSettings.enabled(.grok) }
         precondition(!emptyUsageController.testHookHasStatusItem)
@@ -198,7 +201,7 @@ import AppKit
             grokAvailability: { .readyToCheck }, fetchUsage: { _ in
                 throttledFetches += 1
                 throw UsageFailure.throttled(Date().addingTimeInterval(60))
-            })
+            }, authenticationRevision: { _ in Data([1]) })
         throttledController.onState = { throttleReported = $0 == UsageFailure.throttled(Date()).localizedDescription }
         throttledController.synchronize()
         waitFor { throttleReported }
@@ -206,23 +209,28 @@ import AppKit
         validationSettings.setEnabled(false, for: .grok)
         validationSettings.setEnabled(true, for: .grok)
         throttledController.synchronize()
+        waitFor { !throttledController.testHookFetching }
         precondition(throttledFetches == 1, "Retry-After must not be bypassed by toggling")
         validationSettings.setEnabled(false, for: .grok)
+        verifyCooldowns(settings: validationSettings, snapshot: paidSnapshot, waitFor: waitFor)
+        try verifyGeminiFallback()
 
         validationSettings.setEnabled(true, for: .gemini)
         var geminiFetches = 0
         let toggleController = ProviderStatusController(provider: .gemini, settings: validationSettings,
             geminiAvailability: { .readyToCheck }, geminiAccessibilityGranted: { true }, fetchUsage: { _ in
                 geminiFetches += 1
-                return QuotaSnapshot(quota: weekly, account: CodexAccount(email: "user@example.com", planType: "Pro"))
-            })
+                return .init(snapshot: QuotaSnapshot(quota: weekly, account: CodexAccount(email: "user@example.com", planType: "Pro")))
+            }, authenticationRevision: { _ in Data([1]) }, activitySource: .init(loginRevision: { nil }))
         toggleController.synchronize()
-        waitFor { geminiFetches == 1 }
+        waitFor { !toggleController.testHookFetching }
+        precondition(geminiFetches == 1)
         validationSettings.setEnabled(false, for: .gemini)
         toggleController.synchronize()
         validationSettings.setEnabled(true, for: .gemini)
         toggleController.synchronize()
-        waitFor { geminiFetches == 2 }
+        waitFor { !toggleController.testHookFetching }
+        precondition(geminiFetches == 2)
         precondition(toggleController.testHookActivityItem.isHidden,
                      "Gemini menu must hide the activity item when there are no active or unread tasks")
         let parsedTrajectories = ExternalUsageClient.parseAntigravityTrajectories([
@@ -293,7 +301,8 @@ import AppKit
         precondition(panel.accessibilityLabel()!.contains("Claude"))
         precondition(panel.accessibilityLabel()!.contains("Sonnet 주간"))
         precondition(panel.accessibilityLabel()!.contains("5시간"))
-        let window = AISettingsWindow(settings: settings)
+        let window = AISettingsWindow(settings: settings, claudeAvailability: { .availableOrUnknown },
+            grokAvailability: { .readyToCheck }, geminiAvailability: { .readyToCheck }, geminiAccessibilityGranted: { true })
         func descendants(_ view: NSView) -> [NSView] {
             view.subviews + view.subviews.flatMap(descendants)
         }
@@ -360,7 +369,8 @@ import AppKit
         var availability = ClaudeAvailability.State.notInstalled
         var openedURLs: [URL] = []
         let gatingWindow = AISettingsWindow(settings: gatingSettings,
-            claudeAvailability: { availability }, openClaudeURL: { openedURLs.append($0) })
+            claudeAvailability: { availability }, openClaudeURL: { openedURLs.append($0) },
+            grokAvailability: { .readyToCheck }, geminiAvailability: { .readyToCheck }, geminiAccessibilityGranted: { true })
         precondition(descendants(gatingWindow.window!.contentView!).compactMap { $0 as? NSTextField }
             .contains { $0.stringValue == "미설치" })
         let claudeToggle = descendants(gatingWindow.window!.contentView!).compactMap { $0 as? NSSwitch }
@@ -402,7 +412,7 @@ import AppKit
         let grokWindow = AISettingsWindow(settings: gatingSettings,
             claudeAvailability: { .availableOrUnknown },
             grokAvailability: { grokAvailability }, openGrokURL: { openedGrokURLs.append($0) },
-            geminiAvailability: { .readyToCheck })
+            geminiAvailability: { .readyToCheck }, geminiAccessibilityGranted: { true })
         let grokToggle = descendants(grokWindow.window!.contentView!).compactMap { $0 as? NSSwitch }
             .first { $0.identifier?.rawValue == "grok" }!
         grokToggle.performClick(nil)
@@ -437,5 +447,118 @@ import AppKit
             try opaque.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path))
         }
         print("PASS: provider defaults, persistence, independent settings, usage parsing, missing/invalid data, expiry, logos, settings UI")
+    }
+
+    private static func verifyCooldowns(settings: ProviderSettings, snapshot: QuotaSnapshot,
+                                        waitFor: (() -> Bool) -> Void) {
+        let retry = Date().addingTimeInterval(900)
+        for disabledAtCompletion in [false, true] {
+            settings.setEnabled(true, for: .grok)
+            let started = DispatchSemaphore(value: 0), finish = DispatchSemaphore(value: 0)
+            var revision = Data([1])
+            var calls = 0
+            let controller = ProviderStatusController(provider: .grok, settings: settings,
+                grokAvailability: { .readyToCheck }, fetchUsage: { _ in
+                    calls += 1
+                    if calls == 1 {
+                        started.signal()
+                        precondition(finish.wait(timeout: .now() + 3) == .success)
+                        throw UsageFailure.throttled(retry)
+                    }
+                    return .init(snapshot: snapshot)
+                }, authenticationRevision: { _ in revision })
+            controller.synchronize()
+            precondition(started.wait(timeout: .now() + 3) == .success)
+            settings.setEnabled(false, for: .grok)
+            controller.synchronize()
+            if !disabledAtCompletion {
+                settings.setEnabled(true, for: .grok)
+                controller.synchronize()
+            }
+            finish.signal()
+            waitFor { !controller.testHookFetching }
+            if disabledAtCompletion {
+                settings.setEnabled(true, for: .grok)
+                controller.synchronize()
+                waitFor { !controller.testHookFetching }
+            }
+            precondition(calls == 1 && !settings.grokUsageVerified, "A late 429 survives off/on for the same credentials")
+            revision = Data([2])
+            controller.refresh()
+            waitFor { !controller.testHookFetching }
+            precondition(calls == 2 && settings.grokUsageVerified, "The previous account must not block a new one")
+            settings.setEnabled(false, for: .grok)
+            controller.synchronize()
+        }
+        settings.setEnabled(true, for: .grok)
+        var revision = Data([1])
+        let rotated = ProviderStatusController(provider: .grok, settings: settings,
+            grokAvailability: { .readyToCheck }, fetchUsage: { _ in
+                if revision == Data([1]) {
+                    revision = Data([2])
+                    throw UsageFailure.throttled(retry)
+                }
+                return .init(snapshot: snapshot)
+            }, authenticationRevision: { _ in revision })
+        rotated.refresh()
+        waitFor { !rotated.testHookFetching }
+        precondition(settings.grokUsageVerified, "An in-flight credential change must discard the old response")
+        settings.setEnabled(false, for: .grok)
+        settings.setEnabled(true, for: .claude)
+        var calls = 0, delivered = 0
+        let claude = ProviderStatusController(provider: .claude, settings: settings,
+            claudeAvailability: { .availableOrUnknown }, fetchUsage: { _ in
+                calls += 1
+                return .init(snapshot: snapshot, throttledUntil: retry)
+            }, authenticationRevision: { _ in Data([1]) })
+        claude.onQuota = { if $0 != nil { delivered += 1 } }
+        claude.refresh()
+        waitFor { !claude.testHookFetching }
+        claude.presentation(offline: true, checking: false)
+        claude.presentation(offline: false, checking: false)
+        waitFor { !claude.testHookFetching }
+        precondition(calls == 1 && delivered == 1, "Reconnection must preserve CLI data and the OAuth deadline")
+        settings.setEnabled(false, for: .claude)
+    }
+
+    private static func verifyGeminiFallback() throws {
+        let retry = Date().addingTimeInterval(900)
+        let buckets = ["buckets": [["modelId": "gemini-pro", "remainingFraction": 0.75]]]
+        let missingLocal: () throws -> QuotaSnapshot = { throw UsageFailure.credentialsUnavailable }
+        for limitedCall in 1...2 {
+            var calls = 0
+            do {
+                _ = try ExternalUsageClient.gemini(local: missingLocal, cli: {
+                    try ExternalUsageClient.geminiCLI(credentials: ["access_token": "fixture"]) { _, _, _ in
+                        calls += 1
+                        if calls == limitedCall { throw UsageFailure.throttled(retry) }
+                        return [:]
+                    }
+                })
+                preconditionFailure("A Gemini throttle must propagate at both discovery and quota retrieval")
+            } catch UsageFailure.throttled(let date) {
+                precondition(date == retry && calls == limitedCall)
+            }
+        }
+        let anonymous = try ExternalUsageClient.gemini(local: missingLocal, cli: {
+            try ExternalUsageClient.geminiCLI(credentials: ["access_token": "fixture"]) { url, _, _ in
+                if url.hasSuffix("loadCodeAssist") { return ["paidTier": ["id": "standard-tier"]] }
+                return buckets
+            }
+        })
+        precondition(anonymous.snapshot.account?.email == nil && anonymous.snapshot.account?.planType == "Paid")
+        let payload = Data(#"{"email":"cli@example.com"}"#.utf8).base64EncodedString()
+        let cli = try ExternalUsageClient.gemini(local: missingLocal, cli: {
+            try ExternalUsageClient.geminiCLI(credentials: ["access_token": "fixture", "id_token": "a.\(payload).c"]) { url, _, _ in
+                if url.hasSuffix("loadCodeAssist") { throw UsageFailure.server }
+                return buckets
+            }
+        })
+        precondition(cli.snapshot.account?.email == "cli@example.com" && cli.activityEmail == nil,
+                     "A CLI identity is never evidence of the Antigravity activity account")
+        let local = try ExternalUsageClient.gemini(local: {
+            QuotaSnapshot(quota: cli.snapshot.quota, account: CodexAccount(email: "local@example.com", planType: nil))
+        }, cli: { preconditionFailure("A local snapshot does not need CLI fallback") })
+        precondition(local.activityEmail == "local@example.com")
     }
 }

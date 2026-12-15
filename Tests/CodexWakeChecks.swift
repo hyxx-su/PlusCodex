@@ -55,7 +55,7 @@ import AppKit
         precondition(plusModels.map(\.id) == ["gpt-6-sol", "gpt-6-luna"])
         let keyModels = CodexWakeModel.availableForWake(catalog,
             account: CodexWakeAccount(type: "apiKey", planType: nil))
-        precondition(keyModels == plusModels)
+        precondition(keyModels.isEmpty, "API keys must not offer billable wake models")
         wake.select(sol)
         precondition(wake.modelID == "gpt-6-sol" && wake.effort == "low")
         defaults.set("medium", forKey: "codexWake.effort")
@@ -121,6 +121,11 @@ import AppKit
         wake.scheduledResetAt = due
         wake.nextAttemptAt = due
         let scheduler = CodexWakeScheduler(settings: wake)
+        scheduler.apiKeyMode = true
+        scheduler.tick(quota: Quota(primary: nil, secondary: nil), offline: false, quotaFetchedAt: due, now: due)
+        precondition(wake.enabled && wake.scheduledResetAt == due && wake.nextAttemptAt == due,
+                     "API mode must leave saved ChatGPT wake settings and schedule intact")
+        scheduler.apiKeyMode = false
         let correctedQuota = Quota(primary: QuotaWindow(usedPercent: 20,
             windowDurationMins: 300, resetsAt: correctedReset.timeIntervalSince1970), secondary: nil)
         precondition(scheduler.prepareAttempt(quota: correctedQuota, offline: false,

@@ -17,6 +17,25 @@ enum CodexHistoryActivity {
 
     enum ReadError: Error { case unavailable, unsupportedSchema }
 
+    // API-key logins have no workspace IDs. Only local Desktop threads
+    // without either creator ID can be candidates for the current session.
+    static let apiKeyThread = """
+        creator_user_id IS NULL AND creator_account_id IS NULL
+        AND source = 'vscode' AND originator = 'Codex Desktop'
+        """
+
+    // A new turn does not prove that a title in an ownerless thread is new.
+    // Return seconds for either state schema, or suppress an unverifiable title.
+    static func creationTimeColumn(in state: OpaquePointer?) -> String {
+        if sqlite3_table_column_metadata(state, nil, "threads", "created_at_ms", nil, nil, nil, nil, nil) == SQLITE_OK {
+            return "created_at_ms / 1000.0"
+        }
+        if sqlite3_table_column_metadata(state, nil, "threads", "created_at", nil, nil, nil, nil, nil) == SQLITE_OK {
+            return "created_at"
+        }
+        return "NULL"
+    }
+
     private static let recentForeignDesktop = """
         t.archived = 0 AND t.source = 'vscode' AND t.history_mode = 'paginated'
         AND t.originator = 'Codex Desktop'
@@ -29,13 +48,14 @@ enum CodexHistoryActivity {
     // history/rollouts only for recent foreign candidates or verified work in flight.
     static func recentResumeIDs(in state: OpaquePointer, principal: CodexActivityPrincipal,
                                 now: Date) throws -> Set<String> {
+        guard case let .chatGPT(userID, accountID) = principal else { return [] }
         let rows = try prepare(state, """
             SELECT t.id FROM threads t WHERE \(recentForeignDesktop) AND t.rollout_path IS NOT NULL
             ORDER BY t.updated_at DESC LIMIT 16
             """)
         defer { sqlite3_finalize(rows) }
-        bindValue(principal.userID, to: rows, index: 1)
-        bindValue(principal.accountID, to: rows, index: 2)
+        bindValue(userID, to: rows, index: 1)
+        bindValue(accountID, to: rows, index: 2)
         sqlite3_bind_double(rows, 3, now.timeIntervalSince1970 - 120)
         var ids: Set<String> = []
         while try step(rows) {
@@ -68,11 +88,15 @@ enum CodexHistoryActivity {
         }
         let pathColumn = hasColumn("rollout_path") ? "t.rollout_path" : "NULL"
         let hasOriginator = hasColumn("originator")
+        if principal == .apiKey && (legacyNotBefore == nil || !hasOriginator) {
+            return Snapshot(activities: [], readIDs: [], archivedIDs: [])
+        }
         let originColumn = hasOriginator ? "t.originator" : "NULL"
+        let created = principal == .apiKey ? creationTimeColumn(in: state) : "NULL"
         let selectThread = """
             SELECT COALESCE(NULLIF(t.name, ''), t.title), t.archived, t.source,
                    t.history_mode, t.updated_at, r.first_unread_turn, r.last_published_turn,
-                   t.creator_user_id, t.creator_account_id, t.id, \(pathColumn), \(originColumn)
+                   t.creator_user_id, t.creator_account_id, t.id, \(pathColumn), \(originColumn), \(created)
             FROM threads t LEFT JOIN thread_read_receipts r ON r.thread_id = t.id
             """
         let eligible = "t.archived = 0 AND t.source = 'vscode' AND t.history_mode = 'paginated'"
@@ -119,7 +143,15 @@ enum CodexHistoryActivity {
             remainingRetries.remove(id)
             let ownerUser = string(thread, 7), ownerAccount = string(thread, 8)
             let legacy = ownerUser == nil && ownerAccount == nil
-            let knownHistory = legacy || (ownerUser == principal.userID && ownerAccount == principal.accountID)
+            let knownHistory: Bool
+            switch principal {
+            case .apiKey:
+                // Retained IDs bypass the discovery query, so check them here too.
+                guard legacy, string(thread, 11) == "Codex Desktop" else { return }
+                knownHistory = true
+            case let .chatGPT(userID, accountID):
+                knownHistory = legacy || (ownerUser == userID && ownerAccount == accountID)
+            }
             if resumedCandidates != nil && knownHistory { return }
             if sqlite3_column_int(thread, 1) != 0 {
                 if retainingIDs.contains(id), knownHistory || observedTurns[id] != nil { result.archivedIDs.insert(id) }
@@ -181,6 +213,10 @@ enum CodexHistoryActivity {
             let futureLimit = now.timeIntervalSince1970 + 5
             var stateUpdatedAt = updated
             let cutoff = max(desktopLaunchedAt, legacyNotBefore ?? desktopLaunchedAt).timeIntervalSince1970
+            // Desktop launch timestamps tolerate clock skew, but account
+            // boundaries must never admit a turn from the preceding login.
+            let legacyCutoff = principal == .apiKey ? cutoff : max(desktopLaunchedAt.timeIntervalSince1970 - 5,
+                                   legacyNotBefore?.timeIntervalSince1970 ?? 0)
             let deferred = recovery?.deferred == true
             if deferred {
                 pendingIDs.insert(id)
@@ -233,10 +269,16 @@ enum CodexHistoryActivity {
             guard let latest, latest.started > 0, latest.started <= futureLimit else { return }
             let (turnID, status, started, completed) = (latest.id, latest.status, latest.started, latest.completed)
             let active = status == "inProgress"
-            if legacy && started < (legacyNotBefore ?? desktopLaunchedAt).timeIntervalSince1970 - 5 { return }
+            if legacy && started < legacyCutoff { return }
             if active && started < desktopLaunchedAt.timeIntervalSince1970 - 5 { return }
+            let createdAt = sqlite3_column_double(thread, 12)
+            let canShowTitle = principal != .apiKey || (createdAt >= cutoff && createdAt <= futureLimit)
+            let title = (canShowTitle ? string(thread, 0) : nil) ?? L10n.text("Codex 채팅")
 
             if let observed, observed.id != turnID, observed.startedAtMs > 0 {
+                if observed.isTerminal, string(thread, 6) == observed.id, string(thread, 5) == nil {
+                    result.previousReadTurnIDs[id] = observed.id
+                }
                 var sql: [CodexRolloutActivity.Turn] = []
                 if knownHistory, let projected, projected.started * 1000 >= observed.startedAtMs {
                     if priorTurns == nil {
@@ -266,12 +308,12 @@ enum CodexHistoryActivity {
                     recovered: recovery?.turns ?? [])
                 for turn in prior {
                     guard turn.started > 0, turn.started <= futureLimit, (turn.completed ?? 0) <= futureLimit,
-                          !legacy || turn.started >= (legacyNotBefore ?? desktopLaunchedAt).timeIntervalSince1970 - 5,
+                          !legacy || turn.started >= legacyCutoff,
                           knownHistory || (turn.hasRootUserStart && turn.started >= cutoff) else { continue }
                     let wasRead = string(thread, 6) == turn.id && string(thread, 5) == nil
                     if wasRead { result.previousReadTurnIDs[id] = turn.id }
                     result.previousTurns.append(ThreadActivity(id: id,
-                        title: string(thread, 0) ?? L10n.text("Codex 채팅"), runtime: "idle",
+                        title: title, runtime: "idle",
                         latestTurn: ThreadTurnState(key: turn.id, id: turn.id, status: turn.status,
                             startedAtMs: turn.started * 1000),
                         unread: turn.status == "completed" && !wasRead, updatedAt: turn.completed ?? now.timeIntervalSince1970))
@@ -279,37 +321,43 @@ enum CodexHistoryActivity {
             }
             let read = !active && string(thread, 6) == turnID && string(thread, 5) == nil
             if read { result.readIDs.insert(id) }
-            var row = ThreadActivity(id: id, title: string(thread, 0) ?? L10n.text("Codex 채팅"),
+            var row = ThreadActivity(id: id, title: title,
                 runtime: active ? "active" : "idle",
                 latestTurn: ThreadTurnState(key: turnID, id: turnID, status: status, startedAtMs: started * 1000),
                 unread: !active && status == "completed" && string(thread, 6) == turnID && string(thread, 5) != nil,
                 updatedAt: max(started, completed ?? stateUpdatedAt))
-            // History cannot prove liveness during a long gap. Keep the row as
-            // unconfirmed instead of spinning forever or sending a false finish.
+            // A quiet turn can keep its row animation without confirming events.
+            // A deferred read may still be hiding a completion in the unread suffix.
             row.stateConfirmed = !active || (!deferred && now.timeIntervalSince1970 - stateUpdatedAt <= 120)
+            row.isQuietHistoryTurn = active && completed == nil && !deferred && !row.stateConfirmed
             result.activities.append(row)
             if !knownHistory { result.resumedIDs.insert(id) }
         }
         if resumedCandidates == nil {
+            let ownership = principal == .apiKey ? apiKeyThread : """
+                (t.creator_user_id = ? AND t.creator_account_id = ?)
+                    OR (t.creator_user_id IS NULL AND t.creator_account_id IS NULL)
+                """
             let candidates = try prepare(state, selectThread + """
-                 WHERE \(eligible) AND ((t.creator_user_id = ? AND t.creator_account_id = ?)
-                    OR (t.creator_user_id IS NULL AND t.creator_account_id IS NULL))
+                 WHERE \(eligible) AND (\(ownership))
                  ORDER BY t.recency_at_ms DESC LIMIT 108
                 """)
             defer { sqlite3_finalize(candidates) }
-            bindValue(principal.userID, to: candidates, index: 1)
-            bindValue(principal.accountID, to: candidates, index: 2)
+            if case let .chatGPT(userID, accountID) = principal {
+                bindValue(userID, to: candidates, index: 1)
+                bindValue(accountID, to: candidates, index: 2)
+            }
             // Eight spare candidates let empty or ineligible rows fall through
             // without paging through the entire database.
             while result.activities.count < 100, try step(candidates) { try collect(candidates) }
 
-            if hasOriginator {
+            if hasOriginator, case let .chatGPT(userID, accountID) = principal {
                 let resumed = try prepare(state, selectThread + """
                      WHERE \(recentForeignDesktop) ORDER BY t.updated_at DESC LIMIT 16
                     """)
                 defer { sqlite3_finalize(resumed) }
-                bindValue(principal.userID, to: resumed, index: 1)
-                bindValue(principal.accountID, to: resumed, index: 2)
+                bindValue(userID, to: resumed, index: 1)
+                bindValue(accountID, to: resumed, index: 2)
                 sqlite3_bind_double(resumed, 3, now.timeIntervalSince1970 - 120)
                 let limit = result.activities.count + 8
                 while result.activities.count < limit, try step(resumed) { try collect(resumed) }
@@ -347,10 +395,11 @@ enum CodexHistoryActivity {
         defer { sqlite3_close(state) }
         let history = try open(home.appendingPathComponent("thread_history_1.sqlite"))
         defer { sqlite3_close(history) }
+        let ownership = principal == .apiKey ? apiKeyThread : "t.creator_user_id = ? AND t.creator_account_id = ?"
         let owner = try prepare(state, """
             SELECT r.first_unread_turn, r.last_published_turn
             FROM threads t LEFT JOIN thread_read_receipts r ON r.thread_id = t.id
-            WHERE t.id = ? AND t.creator_user_id = ? AND t.creator_account_id = ?
+            WHERE t.id = ? AND \(ownership)
               AND t.archived = 0 AND t.source = 'vscode' AND t.history_mode = 'paginated'
             """)
         defer { sqlite3_finalize(owner) }
@@ -362,8 +411,10 @@ enum CodexHistoryActivity {
         var results = [String: TerminalTurn]()
         for (id, turnID) in observed {
             bind(id, to: owner)
-            bindValue(principal.userID, to: owner, index: 2)
-            bindValue(principal.accountID, to: owner, index: 3)
+            if case let .chatGPT(userID, accountID) = principal {
+                bindValue(userID, to: owner, index: 2)
+                bindValue(accountID, to: owner, index: 3)
+            }
             guard try step(owner) else { continue }
             bind(id, to: turn)
             bindValue(turnID, to: turn, index: 2)

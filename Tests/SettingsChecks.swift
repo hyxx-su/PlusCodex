@@ -1,9 +1,12 @@
 import AppKit
 import ServiceManagement
+import UserNotifications
 
 @main struct SettingsChecks {
     static func main() throws {
         _ = NSApplication.shared
+        verifyCodexAPIKeyMode()
+        verifyNotificationPermissionActivation()
         verifyGeminiPermissionActivation()
         let suite = "PlusCodex.settings.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -24,7 +27,8 @@ import ServiceManagement
         let settings = ProviderSettings(defaults: defaults)
         let wakeSettings = CodexWakeSettings(defaults: defaults)
         var openedDiscordURL: URL?
-        let window = AISettingsWindow(settings: settings, wakeSettings: wakeSettings, login: login,
+        let window = AISettingsWindow(settings: settings, permissionOnboarding: passivePermissions(defaults),
+                                      wakeSettings: wakeSettings, login: login,
                                       claudeAvailability: { .availableOrUnknown },
                                       grokAvailability: { .readyToCheck },
                                       geminiAvailability: { .readyToCheck },
@@ -121,7 +125,8 @@ import ServiceManagement
         precondition(L10n.translation(NotificationKind.completion.descriptionKey, language: .english)
             == "Automatically enable completion notifications for new tasks.")
         let expirySettings = NotificationSettings(defaults: defaults)
-        let expiryWindow = AISettingsWindow(settings: settings, notificationSettings: expirySettings, login: login,
+        let expiryWindow = AISettingsWindow(settings: settings, notificationSettings: expirySettings,
+                                            permissionOnboarding: passivePermissions(defaults), login: login,
                                             claudeAvailability: { .availableOrUnknown },
                                             grokAvailability: { .readyToCheck },
                                             geminiAvailability: { .readyToCheck })
@@ -223,7 +228,8 @@ import ServiceManagement
         defaults.set("selected.caf", forKey: "notifications.sound.customName")
         let customSoundSettings = NotificationSettings(defaults: defaults, soundDirectory: soundDirectory)
         let expandedWindow = AISettingsWindow(settings: settings,
-                                              notificationSettings: customSoundSettings, login: login,
+                                              notificationSettings: customSoundSettings,
+                                              permissionOnboarding: passivePermissions(defaults), login: login,
                                               claudeAvailability: { .availableOrUnknown },
                                               grokAvailability: { .readyToCheck },
                                               geminiAvailability: { .readyToCheck })
@@ -283,6 +289,242 @@ import ServiceManagement
         print("PASS: login, native switches, notification hit targets, Discord footer, Claude/Grok loading, stable overlays and task row")
     }
 
+    private static func passivePermissions(_ defaults: UserDefaults) -> PermissionOnboarding {
+        PermissionOnboarding(defaults: defaults, notificationsNeeded: { false },
+            readAuthorization: { $0(.authorized, .banner) },
+            requestAuthorization: { _ in preconditionFailure("Unexpected notification consent") },
+            openSystemSettings: { _ in preconditionFailure("Unexpected System Settings") })
+    }
+
+    private static func verifyCodexAPIKeyMode() {
+        let suite = "PlusCodex.CodexAPIKeyMode.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ProviderSettings(defaults: defaults)
+        settings.setEnabled(true, for: .claude)
+        precondition(settings.setMenuBarFormat("{5h}% | {5h_time}", for: .codex))
+        let notifications = NotificationSettings(defaults: defaults)
+        notifications.setEnabled(false, for: .reset)
+        let wake = CodexWakeSettings(defaults: defaults)
+        wake.setEnabled(true)
+        wake.setMessage("Saved message")
+        wake.lastFailure = "Previous wake failure"
+        let modelRequested = DispatchSemaphore(value: 0)
+        var claude = ClaudeAvailability.State.availableOrUnknown
+        let controller = AISettingsWindow(settings: settings, notificationSettings: notifications,
+            permissionOnboarding: passivePermissions(defaults), wakeSettings: wake,
+            loadWakeModels: {
+                modelRequested.signal()
+                return [CodexWakeModel(id: "gpt-6-luna", model: nil, displayName: "Stale model",
+                    defaultReasoningEffort: nil, supportedReasoningEfforts: [.init(reasoningEffort: "low")], hidden: false)]
+            },
+            login: LoginLaunchController(defaults: defaults, readStatus: { .notRegistered }),
+            language: LanguageSettings(defaults: defaults), claudeAvailability: { claude },
+            grokAvailability: { .readyToCheck }, geminiAvailability: { .readyToCheck },
+            geminiAccessibilityGranted: { false })
+        controller.onWakeSettingsChanged = { preconditionFailure("A mode change cannot reschedule wake-up") }
+        let window = controller.window!
+        let root = window.contentView!
+        func descendants(_ view: NSView) -> [NSView] {
+            view.subviews + view.subviews.flatMap(descendants)
+        }
+        let views = descendants(root)
+        func view(_ id: String) -> NSView { views.first { $0.identifier?.rawValue == id }! }
+        let wakeToggle = view("codexWakeEnabled") as! NSSwitch
+        let model = view("codexWakeModel") as! NSButton
+        let message = view("codexWakeMessage") as! NSTextField
+        let format = view("menuBarFormat-codex") as! NSTextField
+        let help = view("menuBarFormat-help-codex") as! NSButton
+        let claudeFormat = view("menuBarFormat-claude") as! NSTextField
+        let wakeDescription = views.compactMap { $0 as? NSTextField }.first { $0.accessibilityHelp() == wake.lastFailure }!
+        let formats = views.compactMap { $0 as? MenuBarFormatSettingsView }.first!
+        let search = views.compactMap { $0 as? NSTextField }.first { $0.placeholderString == L10n.text("설정 검색") }!
+        func searchFor(_ key: String) -> NSButton {
+            search.stringValue = L10n.text(key)
+            controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search))
+            return root.subviews.compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == search.stringValue }!
+        }
+        func send(_ control: NSControl) {
+            precondition(NSApp.sendAction(control.action!, to: control.target, from: control))
+        }
+        let saved = NSDictionary(dictionary: defaults.persistentDomain(forName: suite)!)
+        let quotaKinds: Set<NotificationKind> = [.quota, .reset, .resetCreditExpiry]
+        let wakeResult = searchFor("깨우기 모델")
+        precondition(!wakeResult.isHidden && wakeToggle.state == .on)
+        let quota = Quota(primary: QuotaWindow(usedPercent: 45, windowDurationMins: 300, resetsAt: nil), secondary: nil)
+        controller.updateMenuBarQuota(.codex, quota: quota)
+        precondition(help.accessibilityHelp()?.contains("{5h}") == true)
+        controller.update(.codex, status: "fixture@example.invalid")
+        let status = views.compactMap { $0 as? NSTextField }.first { $0.stringValue == "fixture@example.invalid" }!
+        // Keep the main queue busy until the old model request has started, then switch before it can apply.
+        send(model)
+        precondition(modelRequested.wait(timeout: .now() + 3) == .success)
+        let panel = window.childWindows!.first!
+        controller.setCodexAPIKeyMode(true)
+        controller.update(.codex, status: L10n.text("API 키"))
+        controller.updateMenuBarQuota(.codex, quota: quota)
+        controller.setCodexAPIKeyMode(true)
+        precondition(panel.parent == nil && !panel.isVisible && wakeResult.isHidden)
+        precondition(!wakeToggle.isEnabled && wakeToggle.state == .off && !model.isEnabled)
+        precondition(!message.isEnabled && message.stringValue.isEmpty)
+        precondition((view("codex") as! NSSwitch).state == .on)
+        precondition(format.superview!.isHidden && !claudeFormat.superview!.isHidden && formats.frame.height == 144)
+        send(wakeToggle)
+        send(model)
+        precondition(window.childWindows?.isEmpty != false)
+        message.stringValue = "Late edit"
+        controller.controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification, object: message))
+        format.stringValue = "{1w}%"
+        formats.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: format))
+        send(view("menuBarFormat-reset-codex") as! NSButton)
+        for kind in NotificationKind.allCases {
+            let toggle = view("notification-\(kind.rawValue)") as! NSSwitch
+            let blocked = quotaKinds.contains(kind)
+            precondition(toggle.isEnabled == !blocked && toggle.state == (blocked ? .off : .on))
+            precondition(searchFor(kind.titleKey).isHidden == blocked)
+            if blocked {
+                toggle.state = notifications.isEnabled(kind) ? .off : .on
+                send(toggle)
+                precondition(toggle.state == .off)
+            }
+        }
+        let formatResult = searchFor("메뉴바 표시 형식")
+        precondition(!formatResult.isHidden)
+        claude = .notInstalled
+        controller.synchronize()
+        precondition(formats.isHidden && formatResult.isHidden)
+        claude = .availableOrUnknown
+        controller.synchronize()
+        precondition(!formats.isHidden && !formatResult.isHidden)
+
+        let arguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain) }
+        for language in AppLanguage.allCases {
+            var localized = arguments
+            localized["appLanguage"] = language.rawValue
+            UserDefaults.standard.setVolatileDomain(localized, forName: UserDefaults.argumentDomain)
+            controller.reloadLocalization()
+            precondition(status.stringValue == L10n.text("API 키") && !message.isEnabled && !model.isEnabled)
+            precondition(wakeDescription.stringValue == L10n.text("API 키 모드에서는 사용할 수 없습니다."))
+            precondition(searchFor("깨우기 모델").isHidden && searchFor("사용량 부족").isHidden)
+            precondition(!searchFor("작업 알림").isHidden && !searchFor("승인 요청").isHidden)
+        }
+        let resetResult = searchFor("사용량 초기화")
+        controller.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: window))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        controller.setCodexAPIKeyMode(false)
+        controller.update(.codex, status: "fixture@example.invalid")
+        precondition(status.stringValue == "fixture@example.invalid" && !resetResult.isHidden)
+        precondition(wakeToggle.isEnabled && wakeToggle.state == .on && model.isEnabled)
+        precondition(wakeDescription.accessibilityHelp() == "Previous wake failure")
+        precondition(help.accessibilityHelp()?.contains("{5h}") == false)
+        precondition(message.isEnabled && message.stringValue == "Saved message")
+        precondition(!format.superview!.isHidden && format.stringValue == "{5h}% | {5h_time}")
+        precondition(formats.frame.height == 252 && !claudeFormat.superview!.isHidden)
+        for kind in quotaKinds {
+            let toggle = view("notification-\(kind.rawValue)") as! NSSwitch
+            precondition(toggle.isEnabled && toggle.state == (kind == .reset ? .off : .on))
+        }
+        precondition(saved.isEqual(to: defaults.persistentDomain(forName: suite)!),
+                     "Mode transitions and late events must leave persisted preferences untouched")
+    }
+
+    private static func verifyNotificationPermissionActivation() {
+        let suite = "PlusCodex.NotificationPermission.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = NotificationSettings(defaults: defaults)
+        for kind in NotificationKind.allCases { settings.setEnabled(false, for: kind) }
+        var status = UNAuthorizationStatus.notDetermined
+        var requests: [() -> Void] = []
+        var opened: [URL] = []
+        let onboarding = PermissionOnboarding(defaults: defaults, notificationsNeeded: { settings.anyEnabled },
+            readAuthorization: { $0(status, .banner) },
+            requestAuthorization: { requests.append($0) },
+            openSystemSettings: { opened.append($0); return true })
+        let controller = AISettingsWindow(settings: ProviderSettings(defaults: defaults),
+            notificationSettings: settings, permissionOnboarding: onboarding,
+            login: LoginLaunchController(defaults: defaults, readStatus: { .notRegistered }),
+            claudeAvailability: { .availableOrUnknown }, grokAvailability: { .readyToCheck },
+            geminiAvailability: { .readyToCheck }, geminiAccessibilityGranted: { false })
+        func descendants(_ view: NSView) -> [NSView] {
+            view.subviews + view.subviews.flatMap(descendants)
+        }
+        let switches = descendants(controller.window!.contentView!).compactMap { $0 as? NSSwitch }
+        let permission = switches.first { $0.identifier?.rawValue == "notification-permission" }!
+        let quota = switches.first { $0.identifier?.rawValue == "notification-quota" }!
+        func toggle(_ control: NSSwitch, _ state: NSControl.StateValue) {
+            control.state = state
+            precondition(control.sendAction(control.action, to: control.target))
+        }
+        func drain() {
+            // The native request completion schedules a second read on the main queue.
+            var done = false
+            DispatchQueue.main.async { DispatchQueue.main.async { done = true } }
+            let deadline = Date().addingTimeInterval(3)
+            while !done && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+            precondition(done)
+        }
+
+        onboarding.checkIfNeeded()
+        toggle(permission, .on)
+        drain()
+        precondition(!settings.anyEnabled && requests.count == 1 && opened.isEmpty,
+                     "Request consent directly even when no notification kinds are enabled")
+        toggle(quota, .on)
+        onboarding.checkIfNeeded()
+        drain()
+        precondition(settings.isEnabled(.quota) && requests.count == 1 && opened.isEmpty)
+        status = .authorized
+        requests.removeFirst()()
+        drain()
+        precondition(permission.state == .on && opened.isEmpty)
+
+        toggle(permission, .off)
+        drain()
+        precondition(opened.count == 1 && permission.state == .on && settings.isEnabled(.quota),
+                     "Only macOS can revoke access")
+        status = .denied
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        drain()
+        precondition(permission.state == .off && opened.count == 1)
+        toggle(permission, .on)
+        drain()
+        precondition(permission.state == .off && opened.count == 2 && requests.isEmpty)
+        toggle(quota, .off)
+        drain()
+        precondition(!settings.isEnabled(.quota) && opened.count == 2 && requests.isEmpty)
+        toggle(quota, .on)
+        drain()
+        precondition(opened.count == 3 && requests.isEmpty, "Denied kinds reopen Settings on explicit enable")
+        status = .provisional
+        controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: controller.window))
+        drain()
+        precondition(permission.state == .on && opened.count == 3)
+        toggle(permission, .off)
+        drain()
+        precondition(permission.state == .on && opened.count == 4)
+
+        status = .notDetermined
+        toggle(quota, .off)
+        toggle(quota, .on)
+        toggle(quota, .off)
+        drain()
+        precondition(requests.isEmpty && opened.count == 4, "An immediately disabled kind must not prompt")
+        toggle(quota, .on)
+        drain()
+        precondition(requests.count == 1 && opened.count == 4 && permission.state == .off)
+        status = .denied
+        requests.removeFirst()()
+        drain()
+        precondition(opened.count == 4 && permission.state == .off, "Respect the native refusal")
+        toggle(permission, .on)
+        drain()
+        precondition(opened.count == 5 && permission.state == .off && settings.isEnabled(.quota))
+        precondition(opened.allSatisfy { $0 == PermissionOnboarding.notificationSettingsURL() })
+        print("PASS: native permission and kind switches, shared startup consent, refusal, revoke and return refresh")
+    }
+
     private static func verifyGeminiPermissionActivation() {
         let suite = "PlusCodex.GeminiPermission.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -293,6 +535,9 @@ import ServiceManagement
         var opens = 0
         var canOpen = true
         let controller = AISettingsWindow(settings: settings,
+            permissionOnboarding: passivePermissions(defaults),
+            login: LoginLaunchController(defaults: defaults, readStatus: { .notRegistered }),
+            claudeAvailability: { .availableOrUnknown }, grokAvailability: { .readyToCheck },
             geminiAvailability: { availability }, openGeminiURL: { _ in },
             geminiAccessibilityGranted: { granted },
             openGeminiAccessibility: { opens += 1; return canOpen })

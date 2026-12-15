@@ -29,6 +29,14 @@ final class QuotaMenuView: NSView {
         return age >= 0 && age <= 10 * 60
     }
 
+    // The overlay and its caption are fixed at creation. Only a matching
+    // presentation can consume a data-only update while a menu is open.
+    func matchesStatus(offline: Bool, missingExecutable: Bool = false,
+                       failureScreen: Bool, failure: String?) -> Bool {
+        self.offline == offline && self.missingExecutable == missingExecutable
+            && showsFailureScreen == failureScreen && (!failureScreen || self.failure == failure)
+    }
+
     init(quota: Quota?, account: CodexAccount? = nil, updatedAt: Date?, failure: String?, intro: Bool = false,
          checkingForUpdates: Bool = false, offline: Bool = false, missingExecutable: Bool = false,
          preservedHeight: CGFloat? = nil,
@@ -287,5 +295,103 @@ final class QuotaMenuView: NSView {
                 : NSFont.systemFont(ofSize: size, weight: weight),
             .foregroundColor: color, .paragraphStyle: style
         ])
+    }
+}
+
+/// API-key mode only receives task status. It never consumes the ChatGPT quota or account.
+final class CodexAPIKeyMenuView: NSView {
+    let language = L10n.language
+    private let openUsage: (URL) -> Void
+    private let usageButton = NSButton(frame: .zero)
+    private let badge = NSAttributedString(string: L10n.text("API 키"), attributes: [
+        .font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: NSColor.labelColor
+    ])
+    private var status = NSAttributedString(string: "")
+    private var showsTaskDivider = false
+    override var isFlipped: Bool { true }
+
+    init(openUsage: @escaping (URL) -> Void = { _ = NSWorkspace.shared.open($0) }) {
+        self.openUsage = openUsage
+        super.init(frame: NSRect(x: 0, y: 0, width: QuotaMenuView.panelWidth, height: 58))
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+
+        let link = L10n.text("API 사용량 보기")
+        usageButton.isBordered = false
+        usageButton.attributedTitle = NSAttributedString(string: link, attributes: [
+            .font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: NSColor.linkColor
+        ])
+        usageButton.image = NSImage(systemSymbolName: "arrow.up.right", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
+        usageButton.imagePosition = .imageTrailing
+        usageButton.contentTintColor = .linkColor
+        usageButton.setAccessibilityRole(.link)
+        usageButton.setAccessibilityLabel(link)
+        usageButton.target = self
+        usageButton.action = #selector(showUsage)
+        usageButton.sizeToFit()
+        let width = ceil(usageButton.frame.width) + 8
+        usageButton.frame = NSRect(x: bounds.width - 12 - width, y: 35, width: width, height: 23)
+        usageButton.autoresizingMask = [.minXMargin]
+        addSubview(usageButton)
+        update(runningCount: nil, incompatible: false)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func update(runningCount: Int?, incompatible: Bool, hasActivities: Bool = false) {
+        let label: String
+        if incompatible {
+            label = L10n.text("작업 감지 미지원")
+        } else if let runningCount {
+            label = runningCount > 0 ? L10n.text("작업 %d개 진행 중", runningCount) : L10n.text("작업 대기 중")
+        } else {
+            label = L10n.text("작업 확인 중")
+        }
+        guard status.string != label || showsTaskDivider != hasActivities else { return }
+        showsTaskDivider = hasActivities
+        status = NSAttributedString(string: label, attributes: [
+            .font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: NSColor.secondaryLabelColor
+        ])
+        setAccessibilityLabel("Codex, \(badge.string), \(label)")
+
+        // Keep the full hit area clear of long localized counts.
+        let contentHeight: CGFloat = 16 + ceil(status.size().width) + 4 > usageButton.frame.minX ? 80 : 58
+        let height = contentHeight + (hasActivities ? 6 : 0)
+        if bounds.height != height {
+            setFrameSize(NSSize(width: bounds.width, height: height))
+            usageButton.setFrameOrigin(NSPoint(x: usageButton.frame.minX, y: contentHeight - usageButton.frame.height))
+        }
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        CodexStatusIcon.image(size: 16, offline: false)?.draw(
+            in: NSRect(x: 16, y: 15, width: 16, height: 16), from: .zero,
+            operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        ("Codex" as NSString).draw(at: NSPoint(x: 39, y: 13), withAttributes: [
+            .font: NSFont.systemFont(ofSize: 16, weight: .bold), .foregroundColor: NSColor.labelColor
+        ])
+        let width = ceil(badge.size().width) + 18
+        let pill = NSRect(x: bounds.width - 16 - width, y: 13, width: width, height: 21)
+        NSColor.labelColor.withAlphaComponent(0.07).setFill()
+        NSBezierPath(roundedRect: pill, xRadius: 10.5, yRadius: 10.5).fill()
+        badge.draw(at: NSPoint(x: pill.minX + 9, y: floor(pill.midY - badge.size().height / 2)))
+        status.draw(at: NSPoint(x: 16, y: floor(46.5 - status.size().height / 2)))
+        if showsTaskDivider {
+            NSColor.separatorColor.setFill()
+            NSRect(x: 14, y: bounds.maxY - 1, width: bounds.width - 28, height: 1 / (window?.backingScaleFactor ?? 2)).fill()
+        }
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(usageButton.frame, cursor: .pointingHand)
+    }
+
+    @objc private func showUsage() {
+        enclosingMenuItem?.menu?.cancelTracking()
+        openUsage(URL(string: "https://platform.openai.com/analytics/usage")!)
     }
 }

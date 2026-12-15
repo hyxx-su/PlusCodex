@@ -205,6 +205,8 @@ private final class AppServerSession {
         }
         let account = CodexWakeAccount(type: accountType,
                                        planType: accountData["planType"] as? String)
+        // A scheduled ChatGPT wake may open this session after a login switch.
+        guard account.supportsWake else { throw CodexWakeError.cancelled }
         var models: [CodexWakeModel] = []
         var cursor: String?
         repeat {

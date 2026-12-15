@@ -174,7 +174,8 @@ import UserNotifications
         let scope = ThreadNotificationPreferences.scope(for: longTask)!
         precondition(!notifications.isThreadNotificationEnabled(.completion, scope: scope))
         preferences.setEnabled(true, for: longTask)
-        precondition(!settings.anyEnabled && preferences.hasEnabledOverrides)
+        precondition(!settings.anyEnabled && !preferences.hasEnabledOverride(in: [longTask]),
+                     "Completed tasks cannot cause a launch permission request")
         precondition(notifications.isThreadNotificationEnabled(.completion, scope: scope),
                      "An explicitly enabled task must notify even when every global kind is off")
         for kind in [NotificationKind.failure, .approval, .answer, .mcp, .appApproval] {
@@ -386,7 +387,7 @@ private func checkValidatedResetNotifications() {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = NotificationSettings(defaults: defaults)
-        let fixture = ResetNotificationFixture(now: Date(timeIntervalSince1970: deadline - 60))
+        let fixture = ResetNotificationFixture(now: Date(timeIntervalSince1970: deadline - 60), defaults: defaults)
         // Seed the old build's accepted future reservation before loading the ledger.
         ResetCycleLedger(defaults: defaults).registered(account: account.email!, name: "primary",
                                                        deadline: deadline, duration: 18000)
@@ -404,7 +405,8 @@ private func checkValidatedResetNotifications() {
                 else { completion(fixture.authorized) }
             },
             addReset: { fixture.add($0, completion: $1) },
-            removeReset: { ids in ids.forEach { fixture.pending.removeValue(forKey: $0) } })
+            removeReset: { ids in ids.forEach { fixture.pending.removeValue(forKey: $0) } },
+            readThreadRequests: { _ in }, currentAuthRevision: { fixture.revision })
         test(fixture, notifications, settings)
     }
     func drain(_ notifications: AppNotifications) { waitUntil { !notifications.resetSyncInProgress } }
@@ -446,6 +448,85 @@ private func checkValidatedResetNotifications() {
         drain(notifications)
         precondition(fixture.additions == 1, "Repeated polling must not duplicate a confirmed reset")
         precondition(fixture.authorizationReads == 1, "Consumed reminders do not re-read permission every poll")
+    }
+
+    isolated { fixture, notifications, _ in
+        notifications.scheduleResets(quota(deadline, used: 55), account: account)
+        drain(notifications)
+        fixture.pending["reset-secondary"] = UNNotificationRequest(identifier: "reset-secondary",
+            content: UNMutableNotificationContent(), trigger: UNTimeIntervalNotificationTrigger(timeInterval: 60, repeats: false))
+        for offset in [-10.0, 10] {
+            fixture.now = Date(timeIntervalSince1970: deadline + offset)
+            notifications.resetFetchTimedOut()
+            drain(notifications)
+            precondition(fixture.pending.isEmpty && fixture.authorizationReads == 0,
+                         "Timeouts must remove legacy timers without authorizing a cached reset")
+        }
+        fixture.now = Date(timeIntervalSince1970: deadline + 35)
+        let rolled = quota(deadline + 18000, used: 0)
+        notifications.scheduleResets(rolled, account: account, requestStartedAt: Date(timeIntervalSince1970: deadline + 5))
+        drain(notifications)
+        precondition(fixture.additions == 0, "A response predating the timeout cannot restore delivery")
+        notifications.scheduleResets(rolled, account: CodexAccount(email: " RESET-A@example.com ", planType: "plus"))
+        drain(notifications)
+        notifications.scheduleResets(rolled, account: account)
+        drain(notifications)
+        precondition(fixture.additions == 1 && fixture.pending.values.first?.content.userInfo["resetAt"] as? Double == deadline,
+                     "Only the first fresh matching cycle after a timeout may notify")
+    }
+
+    // The server may still report the expired deadline after the clock rolls over.
+    for (baseline, stale, renewed, expected) in [(nil as Double?, 80.0, 10.0, 0), (55, 0, 10, 1), (55, 95, 60, 0)] {
+        isolated { fixture, notifications, _ in
+            if let baseline {
+                notifications.scheduleResets(quota(deadline, used: baseline), account: account)
+                drain(notifications)
+            }
+            notifications.resetFetchTimedOut()
+            drain(notifications)
+            fixture.now = Date(timeIntervalSince1970: deadline + 5)
+            notifications.scheduleResets(quota(deadline, used: stale), account: account)
+            drain(notifications)
+            precondition(fixture.authorizationReads == 0)
+            if stale == 0 {
+                notifications.resetFetchTimedOut()
+                drain(notifications)
+            }
+            fixture.now = Date(timeIntervalSince1970: deadline + 65)
+            notifications.scheduleResets(quota(deadline + 18000, used: renewed), account: account)
+            drain(notifications)
+            precondition(fixture.additions == expected,
+                         "Only pre-deadline usage can establish or replace the baseline (stale \(stale))")
+        }
+    }
+
+    for change in ["unknown", "blank", "account", "workspace", "revision", "logout", "plan", "duration", "usage", "late"] {
+        isolated { fixture, notifications, _ in
+            notifications.selectCodexAccount(.workspace("A", generation: UUID(), verified: true))
+            notifications.scheduleResets(quota(deadline), account: account)
+            drain(notifications)
+            notifications.resetFetchTimedOut()
+            drain(notifications)
+            fixture.now = Date(timeIntervalSince1970: deadline + 10)
+            let rolled = quota(deadline + 18000)
+            switch change {
+            case "unknown": notifications.scheduleResets(rolled, account: nil)
+            case "blank": notifications.scheduleResets(rolled, account: .init(email: "  ", planType: "plus"))
+            case "account": notifications.scheduleResets(rolled, account: .init(email: "b@example.com", planType: "plus"))
+            case "workspace": notifications.selectCodexAccount(.workspace("B", generation: UUID(), verified: true))
+            case "revision": fixture.changeRevision()
+            case "logout": notifications.invalidateResetAccount()
+            case "plan": notifications.scheduleResets(quota(deadline + 18000, plan: "free"), account: account)
+            case "duration": notifications.scheduleResets(quota(deadline + 18000, minutes: 10080), account: account)
+            case "usage": notifications.scheduleResets(quota(deadline + 18000, used: 80), account: account)
+            default: fixture.now = Date(timeIntervalSince1970: deadline + 301)
+            }
+            drain(notifications)
+            notifications.scheduleResets(rolled, account: account)
+            drain(notifications)
+            precondition(fixture.additions == 0 && fixture.authorizationReads == 0,
+                         "Do not recover an invalidated or ambiguous cycle after timeout (\(change))")
+        }
     }
 
     for used in [80.0, 90, -.infinity, .infinity, .nan, -1, 101] {
@@ -555,7 +636,7 @@ private func checkValidatedResetNotifications() {
                      "Failed submissions retry only with another fresh fetch")
     }
 
-    for change in 0..<4 {
+    for change in 0..<6 {
         isolated { fixture, notifications, settings in
             notifications.scheduleResets(quota(deadline), account: account)
             drain(notifications)
@@ -566,6 +647,8 @@ private func checkValidatedResetNotifications() {
             if change == 0 { fixture.now = fixture.now.addingTimeInterval(61) }
             if change == 1 { notifications.invalidateResetAccount() }
             if change == 2 { settings.setEnabled(false, for: .reset) }
+            if change == 4 { notifications.resetFetchTimedOut() }
+            if change == 5 { fixture.changeRevision() }
             fixture.holdAuthorization = false
             let completion = fixture.authorization!
             fixture.authorization = nil
@@ -591,6 +674,135 @@ private func checkValidatedResetNotifications() {
         drain(notifications)
         precondition(fixture.pending.isEmpty, "Account invalidation also removes an in-flight immediate submission")
     }
+
+    func flushCallbacks(_ notifications: AppNotifications) {
+        // The permission callback and the add completion each enqueue a main-queue block.
+        var finished = false
+        DispatchQueue.main.async { DispatchQueue.main.async { finished = true } }
+        waitUntil { finished && !notifications.resetSyncInProgress }
+    }
+    for kind in [NotificationKind.update, .quota] {
+        for reenable in [false, true] {
+            isolated { fixture, notifications, settings in
+                let build = UUID().uuidString
+                func check() {
+                    if kind == .update { notifications.updateAvailable(version: "2", build: build) }
+                    else { notifications.checkThresholds(quota(deadline, used: 95), account: account) }
+                }
+                fixture.holdAuthorization = true
+                check()
+                let reply = fixture.authorization!
+                settings.setEnabled(false, for: kind)
+                if reenable { settings.setEnabled(true, for: kind) }
+                reply(true)
+                flushCallbacks(notifications)
+                precondition(fixture.additions == 0 && fixture.defaults.object(forKey: "notifiedUpdateBuild") == nil
+                    && fixture.defaults.object(forKey: "quotaAlertState") == nil,
+                    "Disabled \(kind) must not send or consume the alert while authorization is pending")
+                settings.setEnabled(true, for: kind)
+                fixture.holdAuthorization = false
+                check()
+                flushCallbacks(notifications)
+                check()
+                flushCallbacks(notifications)
+                let key = kind == .update ? "notifiedUpdateBuild" : "quotaAlertState"
+                precondition(fixture.additions == 1 && fixture.defaults.object(forKey: key) != nil,
+                             "Re-enabling \(kind) permits one fresh check and preserves deduplication")
+            }
+        }
+    }
+
+    for change in ["timeout", "invalid", "missing", "other", "revision", "suspended", "denied"] {
+        isolated { fixture, notifications, _ in
+            let generation = UUID()
+            notifications.selectCodexAccount(.workspace("A", generation: generation, verified: true))
+            fixture.holdAuthorization = true
+            let low = quota(deadline, used: 95)
+            notifications.checkThresholds(low, account: account)
+            let reply = fixture.authorization!
+            switch change {
+            case "timeout": notifications.resetFetchTimedOut()
+            case "invalid": notifications.invalidateResetAccount()
+            case "missing": notifications.checkThresholds(low, account: nil)
+            case "other": notifications.checkThresholds(low, account: .init(email: "b@example.com", planType: "plus"))
+            case "revision": fixture.changeRevision()
+            case "suspended": notifications.selectCodexAccount(.workspace("A", generation: generation, verified: false))
+            default: break
+            }
+            reply(change != "denied")
+            flushCallbacks(notifications)
+            precondition(fixture.additions == 0 && fixture.defaults.object(forKey: "quotaAlertState") == nil,
+                         "A stale or unauthorized threshold check must not consume an alert (\(change))")
+        }
+    }
+    isolated { fixture, notifications, _ in
+        notifications.scheduleResets(quota(deadline), account: account)
+        drain(notifications)
+        notifications.resetFetchTimedOut()
+        drain(notifications)
+        notifications.selectCodexAccount(.workspace("B", generation: UUID(), verified: true))
+        fixture.now = Date(timeIntervalSince1970: deadline + 1)
+        notifications.scheduleResets(quota(deadline + 18000), account: account)
+        drain(notifications)
+        precondition(fixture.additions == 0, "An email-only baseline cannot validate a workspace reset")
+    }
+    isolated { fixture, notifications, _ in
+        for (index, workspace) in ["A", "B", "A"].enumerated() {
+            let at = deadline + Double(index * 60)
+            notifications.selectCodexAccount(.workspace(workspace, generation: UUID(), verified: true))
+            notifications.scheduleResets(quota(at, used: 80), account: account)
+            drain(notifications)
+            fixture.now = Date(timeIntervalSince1970: at + 1)
+            notifications.scheduleResets(quota(at + 18000, used: 0), account: account)
+            drain(notifications)
+            notifications.checkThresholds(quota(at + 18000, used: 95), account: account)
+            flushCallbacks(notifications)
+            precondition(fixture.additions == min(2, index + 1) * 2,
+                         "The same email may have independent alerts and resets in two workspaces")
+        }
+    }
+    isolated { fixture, notifications, _ in
+        notifications.selectCodexAccount(.workspace("A", generation: UUID(), verified: true))
+        notifications.scheduleResets(quota(deadline), account: account)
+        drain(notifications)
+        fixture.holdAuthorization = true
+        fixture.now = Date(timeIntervalSince1970: deadline + 1)
+        notifications.scheduleResets(quota(deadline + 18000), account: account)
+        waitUntil { fixture.authorization != nil }
+        let reply = fixture.authorization!
+        notifications.selectCodexAccount(.signedOut)
+        notifications.selectCodexAccount(.workspace("B", generation: UUID(), verified: true))
+        notifications.scheduleResets(quota(deadline + 10, used: 80), account: account)
+        fixture.now = Date(timeIntervalSince1970: deadline + 11)
+        notifications.scheduleResets(quota(deadline + 18010, used: 0), account: account)
+        fixture.holdAuthorization = false
+        fixture.authorized = false
+        reply(true)
+        drain(notifications)
+        precondition(fixture.authorizationReads == 2 && fixture.additions == 0,
+                     "Do not apply a previous account's permission reply to a new cycle")
+    }
+    for delay in [1.0, 61.0] {
+        isolated { fixture, notifications, _ in
+            fixture.holdAuthorization = true
+            let at = fixture.now.timeIntervalSince1970 + (delay == 1 ? 0.5 : 600)
+            notifications.checkThresholds(quota(at, used: 95), account: account)
+            let reply = fixture.authorization!
+            fixture.now.addTimeInterval(delay)
+            reply(true)
+            flushCallbacks(notifications)
+            precondition(fixture.additions == 0, "Do not deliver an expired snapshot or window")
+            fixture.holdAuthorization = false
+            notifications.checkThresholds(quota(at + 18000, used: 95), account: account,
+                                          requestStartedAt: fixture.now.addingTimeInterval(-61))
+            flushCallbacks(notifications)
+            precondition(fixture.authorizationReads == 1, "Reject stale snapshots before requesting permission")
+            notifications.checkThresholds(quota(at + 18000, used: 95), account: account)
+            flushCallbacks(notifications)
+            precondition(fixture.additions == 1, "Expired windows must not consume a fresh alert")
+        }
+    }
+    print("PASS: reset timeout recovery, account and cycle validation, update and quota authorization races")
 }
 
 private final class CompletionPersistenceDefaults: UserDefaults {
@@ -625,10 +837,29 @@ private func checkCompletionPersistenceWork() {
     var restored = CompletionTracker(defaults: defaults, account: "persistence-test")
     precondition(restored.update([row], connected: true, now: now).isEmpty)
     precondition(defaults.recordWrites == 0, "Relaunch must retain duplicate notification protection without rewriting")
-    precondition(restored.update([], connected: true, now: now.addingTimeInterval(31 * 86400)).isEmpty)
+    precondition(restored.update([], connected: true, now: now.addingTimeInterval(30 * 86400 - 1)).isEmpty)
+    precondition(defaults.recordWrites == 0, "Retain the full thirty-day history")
+    precondition(restored.update([], connected: true, now: now.addingTimeInterval(30 * 86400)).isEmpty)
     precondition(defaults.recordWrites == 1)
     let cleared = try! JSONSerialization.jsonObject(with: defaults.data(forKey: key)!) as! [String: Any]
     precondition(cleared.isEmpty, "Aged records must still be removed and persisted")
+    var stream = CompletionTracker()
+    let start = Date(timeIntervalSince1970: floor(now.timeIntervalSince1970))
+    let expired = start.addingTimeInterval(30 * 86400)
+    func transition(at delivery: Date, started: Date, id: String) -> Int {
+        var task = ThreadActivity(id: row.id, title: "", runtime: "active",
+            latestTurn: ThreadTurnState(key: id, id: id, status: "inProgress",
+                                        startedAtMs: started.timeIntervalSince1970 * 1000),
+            unread: false, updatedAt: started.timeIntervalSince1970)
+        precondition(stream.update([task], connected: true, now: delivery).isEmpty)
+        task.runtime = "idle"
+        task.latestTurn?.status = "completed"
+        return stream.update([task], connected: true, now: delivery).count
+    }
+    precondition(transition(at: start, started: start, id: "old") == 1)
+    precondition(stream.update([], connected: true, now: expired).isEmpty)
+    precondition(transition(at: expired, started: start, id: "old") == 0, "Expired stream replay cannot rearm completion")
+    precondition(transition(at: expired, started: expired, id: "new") == 1)
     // Startup can prune a record before any new task arrives. That removal also
     // needs to reach disk on the next connected update.
     defaults.set(try! JSONSerialization.data(withJSONObject: ["old:turn": [
@@ -645,6 +876,8 @@ private func checkCompletionPersistenceWork() {
 
 private final class ResetNotificationFixture {
     var now: Date
+    let defaults: UserDefaults
+    var revision = CodexAuthRevision(modifiedAt: nil, size: 1, fileNumber: 1)
     var pending: [String: UNNotificationRequest] = [:]
     var additions = 0
     var authorized = true
@@ -654,7 +887,13 @@ private final class ResetNotificationFixture {
     var authorization: ((Bool) -> Void)?
     var holdAdditions = false
     var held: (UNNotificationRequest, (Error?) -> Void)?
-    init(now: Date) { self.now = now }
+    init(now: Date, defaults: UserDefaults) {
+        self.now = now
+        self.defaults = defaults
+    }
+    func changeRevision() {
+        revision = CodexAuthRevision(modifiedAt: now, size: 2, fileNumber: 2)
+    }
     func add(_ request: UNNotificationRequest, completion: @escaping (Error?) -> Void) {
         additions += 1
         if holdAdditions { held = (request, completion) }

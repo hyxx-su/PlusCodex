@@ -1,5 +1,31 @@
 [
   {
+    "version": "v1.2.8",
+    "publishedAt": "2026-12-15T00:00:00Z",
+    "url": "https://github.com/hyxx-su/PlusCodex/releases/tag/v1.2.8",
+    "body": "# PlusCodex v1.2.8\n\n- OpenAI API 키로 Codex에 로그인하면 메뉴 막대에 ‘API’가 표시됩니다. 진행 중인 작업을 확인하고 완료·승인 알림을 받을 수 있습니다.\n- ‘API 사용량 보기’를 누르면 OpenAI 사용량 페이지가 열립니다. API 키 모드에서는 구독 한도 알림과 자동 깨우기를 잠시 끄고, ChatGPT로 돌아오면 기존 설정을 복원합니다.\n- 계정을 바꿀 때 이전 작업과 알림이 섞이는 문제를 줄이고, 오래 걸리는 작업도 진행 중인 동안 강조 표시를 유지합니다.\n- 사용량 조회가 늦어지면 최근 조회 결과와 재시도 상태를 구분해 표시합니다. Claude와 Gemini의 조회 제한 처리도 개선했습니다.\n- 첫 실행 시 macOS에서 알림 권한을 바로 요청합니다. 전체 화면에서 설정 창이 뒤로 가는 문제도 수정했습니다.\n\n## English\n\n- Sign in to Codex with an OpenAI API key to see ‘API’ in the menu bar, track running tasks and receive completion and approval notifications.\n- Choose View API usage to open the OpenAI dashboard. Subscription alerts and automatic wake are paused in API key mode. Your preferences return when you switch back to ChatGPT.\n- Task and notification handling is more reliable when switching accounts. Long-running tasks stay highlighted while in progress.\n- Recent usage is labeled when a refresh is delayed. Rate limit handling has improved for Claude and Gemini.\n- PlusCodex now uses the macOS notification prompt directly on first launch. Settings also stays in front in full-screen spaces.",
+    "summary": {
+      "ko": "• OpenAI API 키 로그인 지원\n• 작업 감지와 알림 개선",
+      "en": "• OpenAI API key support\n• Task and alert improvements"
+    },
+    "highlights": {
+      "ko": [
+        "OpenAI API 키로 Codex에 로그인하면 메뉴 막대에 ‘API’가 표시됩니다. 진행 중인 작업을 확인하고 완료·승인 알림을 받을 수 있습니다.",
+        "‘API 사용량 보기’를 누르면 OpenAI 사용량 페이지가 열립니다. API 키 모드에서는 구독 한도 알림과 자동 깨우기를 잠시 끄고, ChatGPT로 돌아오면 기존 설정을 복원합니다.",
+        "계정을 바꿀 때 이전 작업과 알림이 섞이는 문제를 줄이고, 오래 걸리는 작업도 진행 중인 동안 강조 표시를 유지합니다.",
+        "사용량 조회가 늦어지면 최근 조회 결과와 재시도 상태를 구분해 표시합니다. Claude와 Gemini의 조회 제한 처리도 개선했습니다.",
+        "첫 실행 시 macOS에서 알림 권한을 바로 요청합니다. 전체 화면에서 설정 창이 뒤로 가는 문제도 수정했습니다."
+      ],
+      "en": [
+        "Sign in to Codex with an OpenAI API key to see ‘API’ in the menu bar, track running tasks and receive completion and approval notifications.",
+        "Choose View API usage to open the OpenAI dashboard. Subscription alerts and automatic wake are paused in API key mode. Your preferences return when you switch back to ChatGPT.",
+        "Task and notification handling is more reliable when switching accounts. Long-running tasks stay highlighted while in progress.",
+        "Recent usage is labeled when a refresh is delayed. Rate limit handling has improved for Claude and Gemini.",
+        "PlusCodex now uses the macOS notification prompt directly on first launch. Settings also stays in front in full-screen spaces."
+      ]
+    }
+  },
+  {
     "version": "v1.2.7",
     "publishedAt": "2026-12-07T00:00:00Z",
     "url": "https://github.com/hyxx-su/PlusCodex/releases/tag/v1.2.7",

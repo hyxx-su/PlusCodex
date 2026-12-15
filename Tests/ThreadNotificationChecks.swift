@@ -36,6 +36,12 @@ import UserNotifications
                      "An old notification retry must use its original task's mute")
         preferences.setEnabled(true, for: first)
         precondition(preferences.enabled(first))
+        var uncertain = first
+        uncertain.stateConfirmed = false
+        precondition(!preferences.hasEnabledOverride(in: [completedFirst, uncertain, other]))
+        precondition(preferences.hasEnabledOverride(in: [first], matching: originalNotificationScope))
+        precondition(!preferences.hasEnabledOverride(in: [next], matching: originalNotificationScope),
+                     "Pending permission checks cannot transfer to another turn")
         let unknown = task(thread: "one", turn: nil)
         preferences.setEnabled(false, for: unknown)
         precondition(preferences.enabled(unknown) && preferences.enabled(next),
@@ -97,11 +103,48 @@ import UserNotifications
         completed["completed"] = true
         precondition(ThreadActivityMonitor.pendingRequests(in: [completed]).isEmpty)
         checkCodexBannerSessions()
+        checkAPIKeyNotifications()
         try checkExplicitLogout()
         checkCodexSubmissionGeneration(defaults: defaults)
         checkReadCleanup()
         checkImmediateReadCleanup()
+        checkApprovalFallbackSettings()
         print("PASS: inherited task defaults, explicit ON/OFF persistence, new-turn isolation, legacy mutes, retry scopes, missing-turn guards")
+    }
+
+    private static func checkApprovalFallbackSettings() {
+        let suite = "PlusCodex.approval-fallback.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let keys = ["notifications.approval.enabled", "notifications.appApproval.enabled", "notifications.completion.enabled"]
+        let preferences = ThreadNotificationPreferences(defaults: defaults)
+        let dispatcher = AppNotifications(settings: NotificationSettings(defaults: defaults),
+                                          threadPreferences: preferences, resetDefaults: defaults)
+        defaults.set(true, forKey: keys[2])
+        for general in [false, true] {
+            for app in [false, true] {
+                defaults.set(general, forKey: keys[0])
+                defaults.set(app, forKey: keys[1])
+                for delay in [0.25, 0.5, 0.75] {
+                    var tracker = AttentionTracker(preferences: preferences)
+                    var row = ThreadActivity(id: "approval", title: "", runtime: "active",
+                        activeFlags: ["waitingOnApproval"], unread: false, updatedAt: 0)
+                    _ = tracker.update([row], connected: true, now: 0)
+                    var events = tracker.update([row], connected: true, now: min(delay, 0.5))
+                    row.pendingRequests = [PendingThreadRequest(identity: "first", kind: .appApproval)]
+                    events += tracker.update([row], connected: true, now: delay)
+                    let allowed = events.filter {
+                        dispatcher.isThreadNotificationEnabled($0.kind == .approval ? .approval : .appApproval, scope: nil)
+                    }
+                    let expected: [ThreadAttentionKind] = delay >= 0.5 && general ? [.approval] : app ? [.appApproval] : []
+                    precondition(allowed.map(\.kind) == expected, "A disabled fallback must not consume an app approval")
+                    precondition(tracker.update([row], connected: true, now: 1).isEmpty)
+                    row.pendingRequests.insert(.init(identity: "second", kind: .appApproval))
+                    precondition(tracker.update([row], connected: true, now: 2).map(\.requestIdentity) == ["second"])
+                }
+            }
+        }
+        print("PASS: delayed app approvals respect all four combinations of notification settings")
     }
 
     private static func checkCodexBannerSessions() {
@@ -138,7 +181,7 @@ import UserNotifications
             removed.removeAll()
         }
 
-        notifications.start(requestAuthorization: false)
+        notifications.start()
         let startup = queries.removeFirst()
         startup([pending, legacy] + unrelated)
         startup([delivered, oldSession, oldURL])
@@ -178,6 +221,90 @@ import UserNotifications
         print("PASS: same-workspace relaunch and renewal preserve pending/delivered banners; logout, workspace changes and legacy cleanup")
     }
 
+    private static func checkAPIKeyNotifications() {
+        let suite = "PlusCodex.APIKeyNotifications.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let thread = UUID().uuidString
+        CodexWakeSettings(defaults: defaults).recordThreadID(thread)
+        let chat = AppNotifications.CodexBannerAccount.workspace("chat", generation: UUID(), verified: true)
+        let api = AppNotifications.CodexBannerAccount.workspace("api", generation: UUID(), verified: true, apiKey: true)
+        var queries: [([UNNotificationRequest]) -> Void] = []
+        var removed: [String] = []
+        var tasks: [UNNotificationRequest] = []
+        var authorizationReads = 0
+        var held: (request: UNNotificationRequest, finish: (Error?) -> Void)?
+        let notifications = AppNotifications(settings: NotificationSettings(defaults: defaults),
+            threadPreferences: ThreadNotificationPreferences(defaults: defaults), resetDefaults: defaults,
+            readResetAuthorization: { authorizationReads += 1; $0(true) },
+            addReset: { held = ($0, $1) },
+            readThreadRequests: { queries.append($0) }, removeThreadRequests: { removed += $0 },
+            addThreadRequest: { tasks.append($0); $1(nil) },
+            currentAuthRevision: { CodexAuthRevision(modifiedAt: nil, size: nil, fileNumber: nil) })
+        func drain() { RunLoop.main.run(until: Date().addingTimeInterval(0.03)) }
+        func request(_ id: String, _ info: [String: Any] = [:]) -> UNNotificationRequest {
+            let content = UNMutableNotificationContent()
+            content.userInfo = info
+            return UNNotificationRequest(identifier: id, content: content, trigger: nil)
+        }
+        let usage = ["quota-old", "reset-primary", "reset-secondary", "reset-primary-account-1",
+                     "reset-secondary-account-2", "reset-credit-expiry-old"].map { request($0) }
+        let unrelated = [request("update-1", ["updateAvailable": true]), request("reset-primaryOther"),
+                         request("quota-foreign", ["threadProvider": "gemini"]),
+                         request("attention-other", ["threadProvider": "claude", "threadID": thread])]
+        let account = CodexAccount(email: "fixture@example.com", planType: "plus")
+        let low = Quota(primary: QuotaWindow(usedPercent: 95, windowDurationMins: 300, resetsAt: nil), secondary: nil)
+        var row = ThreadActivity(id: thread, title: "Fixture", runtime: "idle",
+            latestTurn: ThreadTurnState(key: "turn", id: "turn", status: "completed"), unread: true, updatedAt: 1)
+        var validations = 0
+        notifications.onValidateCodexLogin = {
+            precondition(Thread.isMainThread)
+            validations += 1
+        }
+        notifications.selectCodexAccount(chat)
+        queries.removeFirst()(usage)
+        notifications.completed(row)
+        notifications.checkThresholds(low, account: account)
+        drain()
+        precondition(tasks.isEmpty && removed.isEmpty && usage.allSatisfy(notifications.isCurrentSession))
+        guard let late = held, late.request.identifier.hasPrefix("quota-") else {
+            preconditionFailure("Expected an in-flight ChatGPT quota notification")
+        }
+        held = nil
+
+        notifications.selectCodexAccount(api)
+        notifications.checkThresholds(low, account: account)
+        row.apiKeyScope = "api"
+        notifications.completed(row)
+        row.runtime = "waitingOnApproval"
+        row.latestTurn = ThreadTurnState(key: "next", id: "next", status: "inProgress")
+        notifications.attentionNeeded(ThreadAttentionEvent(activity: row, kind: .approval, requestIdentity: "approval"))
+        precondition(tasks.count == 2 && tasks[0].identifier.hasPrefix("completion-")
+            && tasks[1].identifier.hasPrefix("attention-"), "The ChatGPT wake ID must not suppress API tasks")
+        let snapshot = queries.removeFirst()
+        snapshot(Array(usage.prefix(3)) + unrelated)
+        snapshot(Array(usage.dropFirst(3)) + tasks)
+        drain()
+        precondition(authorizationReads == 1 && removed.sorted() == usage.map(\.identifier).sorted())
+        precondition(usage.allSatisfy { !notifications.isCurrentSession($0) })
+        precondition(unrelated.allSatisfy(notifications.isCurrentSession) && validations == 0)
+        late.finish(nil)
+        drain()
+        precondition(removed.count == usage.count + 1 && removed.last == late.request.identifier,
+                     "A quota add accepted after both cleanup snapshots must also be removed")
+        precondition(tasks.allSatisfy(notifications.isCurrentSession) && validations == 2)
+        notifications.onValidateCodexLogin = { [weak notifications] in
+            precondition(Thread.isMainThread)
+            notifications?.selectCodexAccount(chat)
+        }
+        precondition(!notifications.isCurrentSession(tasks[0]), "Validate login before accepting a task interaction")
+        snapshot(usage)
+        drain()
+        precondition(usage.allSatisfy(notifications.isCurrentSession) && removed.count == usage.count + 1,
+                     "A stale API cleanup callback must not remove ChatGPT alerts after switching back")
+        print("PASS: API quota cleanup, delayed submission, wake ID isolation and task interaction validation")
+    }
+
     private static func checkExplicitLogout() throws {
         let cli = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: cli) }
@@ -204,8 +331,13 @@ import UserNotifications
         var sent: [(UNNotificationRequest, (Error?) -> Void)] = []
         var removed: [String] = []
         let notifications = AppNotifications(settings: settings, threadPreferences: ThreadNotificationPreferences(defaults: defaults),
-            readThreadRequests: { _ in }, removeThreadRequests: { removed += $0 },
+            resetDefaults: defaults, readThreadRequests: { _ in }, removeThreadRequests: { removed += $0 },
             addThreadRequest: { sent.append(($0, $1)) })
+        var retryValidations = 0
+        notifications.onValidateCodexLogin = {
+            precondition(Thread.isMainThread)
+            retryValidations += 1
+        }
         let generation = UUID()
         let active = AppNotifications.CodexBannerAccount.workspace("owner", generation: generation, verified: true)
         let suspended = AppNotifications.CodexBannerAccount.workspace("owner", generation: generation, verified: false)
@@ -221,11 +353,11 @@ import UserNotifications
         sent[0].1(nil)
         sent[1].1(NSError(domain: "retry-fixture", code: 1))
         drain()
-        precondition(sent.count == 2 && removed.isEmpty)
+        precondition(sent.count == 2 && removed.isEmpty && retryValidations == 0)
 
         var oldLoginAdds: [(UNNotificationRequest, (Error?) -> Void)] = []
         let switched = AppNotifications(settings: settings, threadPreferences: ThreadNotificationPreferences(defaults: defaults),
-            readThreadRequests: { _ in }, removeThreadRequests: { removed += $0 },
+            resetDefaults: defaults, readThreadRequests: { _ in }, removeThreadRequests: { removed += $0 },
             addThreadRequest: { oldLoginAdds.append(($0, $1)) })
         switched.selectCodexAccount(active)
         switched.completed(row)
@@ -237,9 +369,9 @@ import UserNotifications
         oldLoginAdds[1].1(nil)
         RunLoop.main.run(until: Date().addingTimeInterval(5.2))
         precondition(oldLoginAdds.count == 2 && removed == [oldLoginAdds[1].0.identifier])
-        precondition(sent.count == 2, "A due retry waits for verification")
+        precondition(sent.count == 2 && retryValidations == 1, "A due retry validates login and waits for verification")
         notifications.selectCodexAccount(active)
-        precondition(sent.count == 3 && sent[2].0.identifier == sent[1].0.identifier)
+        precondition(retryValidations == 2 && sent.count == 3 && sent[2].0.identifier == sent[1].0.identifier)
         sent[2].1(nil)
         drain()
         precondition(removed == [oldLoginAdds[1].0.identifier])

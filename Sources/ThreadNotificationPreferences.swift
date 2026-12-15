@@ -9,10 +9,16 @@ final class ThreadNotificationPreferences {
 
     static func scope(for activity: ThreadActivity) -> String? {
         guard let turnID = activity.latestTurn?.id, !turnID.isEmpty else { return nil }
-        return "\(activity.id):\(turnID)"
+        let scope = "\(activity.id):\(turnID)"
+        guard let session = activity.apiKeyScope else { return scope }
+        return "apiKey:\(session):\(scope)"
     }
 
     func enabled(_ activity: ThreadActivity) -> Bool { enabled(scope: Self.scope(for: activity)) }
+
+    func permitsApprovalFallback(_ activity: ThreadActivity) -> Bool {
+        NotificationSettings.isEnabled(.approval, defaults: defaults) && enabled(activity)
+    }
 
     func enabled(scope: String?) -> Bool {
         if let scope {
@@ -28,7 +34,15 @@ final class ThreadNotificationPreferences {
         defaults.dictionary(forKey: overridesKey) as? [String: Bool] ?? [:]
     }
 
-    var hasEnabledOverrides: Bool { overrides.values.contains(true) }
+    func hasEnabledOverride(in activities: [ThreadActivity], matching scope: String? = nil) -> Bool {
+        guard !activities.isEmpty else { return false }
+        let selected = overrides
+        return activities.contains { activity in
+            guard activity.stateConfirmed, activity.isRunning,
+                  let key = Self.scope(for: activity) else { return false }
+            return (scope == nil || scope == key) && selected[key] == true
+        }
+    }
 
     func setEnabled(_ enabled: Bool, for activity: ThreadActivity) {
         // A chat-wide fallback would leak a mute into the next task. Wait for
@@ -40,7 +54,8 @@ final class ThreadNotificationPreferences {
         // Keeping this in one dictionary prevents contradictory ON/OFF records.
         selected[scope] = enabled
         defaults.set(selected, forKey: overridesKey)
-        NotificationCenter.default.post(name: .threadNotificationPreferenceChanged, object: activity.id)
+        NotificationCenter.default.post(name: .threadNotificationPreferenceChanged, object: activity.id,
+            userInfo: enabled ? ["enabledScope": scope] : nil)
     }
 }
 extension Notification.Name {

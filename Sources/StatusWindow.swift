@@ -40,11 +40,13 @@ final class StatusWindow: NSWindowController {
         window?.makeKeyAndOrderFront(nil)
     }
 
-    func update(quota: Quota?, fetching: Bool, failure: String?) {
+    func update(quota: Quota?, fetching: Bool, failure: String?, apiKey: Bool = false) {
         if retry.isEnabled == fetching { retry.isEnabled = !fetching }
         let text: String
         if let failure {
-            text = L10n.text("사용량 조회 실패\n%@\n앱은 실행 중입니다. Codex 설치 및 로그인 상태를 확인해 주세요.", failure)
+            text = L10n.text("사용량 조회 실패") + "\n" + failure
+        } else if apiKey {
+            text = "Codex · " + L10n.text("API 키")
         } else if let quota {
             let limits = [quota.primary, quota.secondary].compactMap { $0 }
                 .map { L10n.text("%@ %d%% 남음", $0.label, $0.remaining) }.joined(separator: " · ")

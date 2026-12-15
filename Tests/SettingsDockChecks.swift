@@ -1,10 +1,25 @@
 import AppKit
 
 @main struct SettingsDockChecks {
-    static func main() {
+    static func main() throws {
         let app = NSApplication.shared
         let previousPolicy = app.activationPolicy()
         app.setActivationPolicy(.accessory)
+        if CommandLine.arguments.contains("--cover-settings") {
+            let cover = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 620),
+                                 styleMask: [.titled], backing: .buffered, defer: false)
+            cover.center()
+            DispatchQueue.main.async {
+                app.activate()
+                cover.makeKeyAndOrderFront(nil)
+                cover.orderFrontRegardless()
+                FileHandle.standardOutput.write(Data(String(cover.windowNumber).utf8))
+            }
+            // Also release the helper if a failed precondition terminates the parent.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { app.terminate(nil) }
+            app.run()
+            return
+        }
         let delegate = AppDelegate()
         let settings = delegate.testHookSettingsWindow
         let window = settings.window!
@@ -115,6 +130,36 @@ import AppKit
         settings.present(inFullscreenSpace: false)
         assertOpen()
         precondition(window.level == .normal, "Regular settings must return to the standard window level")
+
+        // A key panel can stay behind another app even when it rises above
+        // all windows in its own process. Compare just these two window IDs.
+        let cover = Process()
+        let ready = Pipe()
+        cover.executableURL = Bundle.main.executableURL
+        cover.arguments = ["--cover-settings"]
+        cover.standardOutput = ready
+        try cover.run()
+        guard let coverID = Int(String(decoding: ready.fileHandleForReading.availableData, as: UTF8.self)) else {
+            preconditionFailure("The helper must publish its window number")
+        }
+        let pair = [window.windowNumber, coverID]
+        func visibleOrder() -> [Int] {
+            NSWindow.windowNumbers(options: .allApplications)?.map(\.intValue).filter { pair.contains($0) } ?? []
+        }
+        func waitForOrder(_ expected: [Int], _ message: String) {
+            let deadline = Date().addingTimeInterval(2)
+            while visibleOrder() != expected && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            precondition(visibleOrder() == expected, message)
+        }
+        window.order(.below, relativeTo: coverID)
+        waitForOrder([coverID, window.windowNumber], "The helper must first cover settings")
+        let settingsItem = menu.items.first { $0.keyEquivalent == "," }!
+        precondition(app.sendAction(settingsItem.action!, to: settingsItem.target, from: settingsItem))
+        waitForOrder(pair, "Choosing Settings again must raise the existing window above another app")
+        assertOpen()
+
         languagePicker.performClick(nil)
         verifyAnchoredPicker(languagePanel, searchLabel: "언어 검색")
         languagePicker.performClick(nil)
@@ -122,8 +167,14 @@ import AppKit
         completeWindowTransition(NSWindow.didMiniaturizeNotification) { window.miniaturize(nil) }
         precondition(app.activationPolicy() == .regular,
                      "Minimizing settings must not remove the Dock entry needed to restore it")
-        completeWindowTransition(NSWindow.didDeminiaturizeNotification) { window.deminiaturize(nil) }
-        window.makeKeyAndOrderFront(nil)
+        completeWindowTransition(NSWindow.didDeminiaturizeNotification) {
+            precondition(app.sendAction(item.action!, to: item.target, from: item))
+        }
+        waitForOrder(pair, "The context menu must restore minimized settings above the other app")
+        precondition(!window.isMiniaturized)
+        assertOpen()
+        cover.terminate()
+        cover.waitUntilExit()
         let closeButton = window.contentView!.subviews.compactMap { $0 as? NSButton }
             .first { $0.accessibilityLabel() == L10n.text("닫기") }!
         closeButton.performClick(nil)
@@ -153,6 +204,6 @@ import AppKit
             assertClosed()
         }
         precondition(closeTransitions == 9)
-        print("PASS: fullscreen settings and anchored pickers, menu-tracking deferral, Dock visibility, reopen and minimize/close")
+        print("PASS: settings above another app, fullscreen pickers, menu-tracking deferral, Dock visibility and minimize/restore")
     }
 }

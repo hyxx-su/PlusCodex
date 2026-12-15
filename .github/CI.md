@@ -5,9 +5,9 @@
 `main` 대상 PR 생성·변경과 `main` 푸시에서 `PlusCodex CI`를 실행합니다.
 `workflow_dispatch`를 통한 수동 실행도 지원합니다.
 
-1. `macOS Build`: 스크립트·리소스 검사, Apple Silicon 앱 빌드, ad-hoc 서명 검증
-2. `Tests`: core / notifications / activity / settings 그룹의 기존 회귀 테스트 실행
-3. `CI Gate`: 빌드와 모든 테스트가 성공했을 때만 통과
+1. `macOS Build`에서 Git이 추적하는 각 `*.sh` 파일을 `bash -n`으로 개별 검사하고 리소스와 테스트 그룹 구성을 확인합니다. 이어서 Apple Silicon 앱을 빌드하고 ad-hoc 서명을 검증합니다.
+2. `Tests`에서 core / notifications / activity / settings 네 그룹으로 나눠 회귀 테스트를 실행합니다.
+3. `CI Gate`는 빌드와 모든 테스트가 성공했을 때만 통과합니다.
 
 macOS 작업은 `macos-15`에서 실행합니다. AppKit 테스트는 러너의 데스크톱 환경에
 영향을 받을 수 있으며, 실제 계정·손쉬운 사용 권한·알림 배너 검증을 대체하지 않습니다.
@@ -20,10 +20,19 @@ DMG·업데이트 피드 생성, GitHub Release 게시와 자동 병합은 수�
 ## 로컬 실행
 
 ```sh
+git ls-files -z -- '*.sh' | xargs -0 -n 1 bash -n --
 bash build.sh
 bash test.sh
-bash test.sh MenuBarFormatChecks SettingsTextEditingChecks
+bash test.sh CodexResetScheduleChecks MenuBarFormatChecks SettingsTextEditingChecks
 ```
+
+`bash test.sh`는 인수가 없으면 기본 목록 전체를 실행하고, 이름을 지정하면 해당 테스트만 실행합니다.
+미등록 이름과 실계정이 필요한 `QuotaStartupChecks`는 거부합니다.
+`activity` 그룹에는 초기화 일정 검사와 IPC 재구독 검사도 포함됩니다.
+`bash test.sh ActivityRecoveryChecks`는 임시 SQLite와 로컬 모의 소켓을 만들어 첫 응답 유실 후
+약 30초 뒤 작업 중·완료·읽음 상태가 복구되는지 검사합니다. 실제 Codex 계정은 사용하지 않습니다.
+기본 테스트를 추가할 때는 `test.sh`와 `.github/workflows/ci.yml`을 함께 갱신하세요.
+CI는 기본 목록의 각 테스트가 네 그룹 전체에서 정확히 한 번씩 실행되는지 검사합니다.
 
 ### 로컬 앱 서명
 
@@ -38,9 +47,8 @@ bash test.sh MenuBarFormatChecks SettingsTextEditingChecks
 - 기존 ad-hoc 앱에서 인증서 서명으로 전환하는 첫 교체에는 권한 재등록이 필요할 수 있습니다.
 - Apple Development 서명은 개발용이며 배포용 Developer ID 서명·공증을 대신하지 않습니다.
 
-인수가 없으면 기존 전체 테스트를 실행합니다. 이름을 지정하면 기본 목록에서 해당
-테스트만 실행하며, 잘못된 이름이나 실제 계정이 필요한 별도 테스트는 거부합니다.
-테스트를 추가할 때는 `test.sh`의 기본 목록과 워크플로의 그룹을 함께 갱신합니다.
+업데이트 배포용 `package-release.sh`는 선택한 인증서와 DMG 안의 앱 서명을 대조합니다.
+배포 서명과 검증 절차는 [업데이트 배포 안내](../UPDATES.md)를 따릅니다.
 
 ## main 보호 정책
 

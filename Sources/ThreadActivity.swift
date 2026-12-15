@@ -5,9 +5,17 @@ import SQLite3
 import CryptoKit
 
 enum ThreadRecordScope {
+    // A login file revision can be matched across launches without inspecting
+    // its contents. With no revision, the session lasts only for this login.
+    static func apiKeySession(_ revision: CodexAuthRevision, fallback: UUID) -> String {
+        guard let signature = revision.fileSignature else { return fallback.uuidString }
+        return key("apiKey:\(signature)")
+    }
+
     static func activityAccount(_ account: String, _ principal: CodexActivityPrincipal) -> String {
+        guard case let .chatGPT(userID, accountID) = principal else { return key("apiKey:\(account)") }
         // User/workspace IDs are case-sensitive, unlike the quota email.
-        let parts = [account.lowercased(), principal.userID, principal.accountID]
+        let parts = [account.lowercased(), userID, accountID]
         let bytes = parts.map { "\($0.utf8.count):\($0)" }.joined().utf8
         return SHA256.hash(data: Data(bytes)).map { String(format: "%02x", $0) }.joined()
     }
@@ -15,6 +23,20 @@ enum ThreadRecordScope {
     static func key(_ account: String) -> String {
         SHA256.hash(data: Data(account.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().utf8))
             .map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func quotaAccount(_ email: String, workspace: String?) -> String {
+        guard let workspace else { return email }
+        return key(email) + ":" + workspace
+    }
+
+    // An older CLI may only return an email. Once a workspace has been
+    // verified for that email, missing routing data cannot start a new ledger.
+    static func confirmQuotaIdentity(_ email: String, workspace: String?, defaults: UserDefaults = .standard) -> Bool {
+        let marker = "codexQuota.workspaceVerified.v1." + key(email)
+        if defaults.bool(forKey: marker) { return workspace != nil }
+        if workspace != nil { defaults.set(true, forKey: marker) }
+        return true
     }
 }
 
@@ -96,7 +118,11 @@ struct ThreadActivity: Equatable {
     var unread: Bool
     var updatedAt: Double
     var stateConfirmed = true
+    // A complete history read still reports inProgress, but its timestamp
+    // is too old to confirm events. Only the task row may use this hint.
+    var isQuietHistoryTurn = false
     var provider: AIProvider = .codex
+    var apiKeyScope: String? = nil
     var statusLabel: String {
         !stateConfirmed ? L10n.text("작업 상태 확인 불가")
             : isRunning ? L10n.text("작업 중") : L10n.text("완료 · 미확인")
@@ -161,10 +187,12 @@ struct CompletionTracker {
     }
     private let defaults: UserDefaults?
     private var savedTurns: [String: TurnRecord] = [:]
+    private static let retention: TimeInterval = 30 * 86400
+    private var nextExpiry = Date.distantFuture
+    private var expiredCompletionThrough: TimeInterval = 0
     private var needsPersistence = false
     private let storageKey: String
     private var previous: [String: ThreadActivity] = [:]
-    private var notifiedTurnIDs: [String: Set<String>] = [:]
     private let sessionStartedAtMs = Date().timeIntervalSince1970 * 1000
 
     init(defaults: UserDefaults? = nil, account: String = "test-local") {
@@ -172,10 +200,31 @@ struct CompletionTracker {
         storageKey = "threadCompletionTurns.v2." + ThreadRecordScope.key(account)
         if let data = defaults?.data(forKey: storageKey),
            let records = try? JSONDecoder().decode([String: TurnRecord].self, from: data) {
-            savedTurns = records.filter { Date().timeIntervalSince($0.value.savedAt) < 30 * 86400 }
-            needsPersistence = savedTurns.count != records.count
-            for record in savedTurns.values where record.notified {
-                notifiedTurnIDs[record.thread, default: []].insert(record.turn)
+            savedTurns = records
+            pruneExpired(at: Date())
+        }
+    }
+
+    private mutating func remember(_ record: TurnRecord, key: String) {
+        savedTurns[key] = record
+        nextExpiry = min(nextExpiry, record.savedAt.addingTimeInterval(Self.retention))
+        needsPersistence = true
+    }
+
+    // Compute the next possible expiry only when a record is due. An updated
+    // record can make the check early, but can never delay eviction.
+    private mutating func pruneExpired(at now: Date) {
+        nextExpiry = .distantFuture
+        for (key, record) in savedTurns {
+            let expiry = record.savedAt.addingTimeInterval(Self.retention)
+            if expiry <= now {
+                if record.notified {
+                    expiredCompletionThrough = max(expiredCompletionThrough, record.savedAt.timeIntervalSince1970)
+                }
+                savedTurns.removeValue(forKey: key)
+                needsPersistence = true
+            } else {
+                nextExpiry = min(nextExpiry, expiry)
             }
         }
     }
@@ -183,11 +232,10 @@ struct CompletionTracker {
     /// Called once a live transition or an ordered history interval proves the outcome.
     /// The next update flushes all records from the same snapshot together.
     mutating func recordTerminal(_ activity: ThreadActivity, now: Date) -> ThreadTurnResult? {
-        guard let turn = activity.latestTurn, turn.isTerminal,
-              notifiedTurnIDs[activity.id, default: []].insert(turn.id).inserted else { return nil }
-        savedTurns[activity.id + ":" + turn.id] = TurnRecord(thread: activity.id, turn: turn.id,
-            running: false, notified: true, savedAt: now)
-        needsPersistence = true
+        guard let turn = activity.latestTurn, turn.isTerminal else { return nil }
+        let key = activity.id + ":" + turn.id
+        guard savedTurns[key]?.notified != true else { return nil }
+        remember(TurnRecord(thread: activity.id, turn: turn.id, running: false, notified: true, savedAt: now), key: key)
         switch turn.status {
         case "completed": return ThreadTurnResult(activity: activity, kind: .completed)
         case "failed": return ThreadTurnResult(activity: activity, kind: .failed)
@@ -202,13 +250,23 @@ struct CompletionTracker {
             return []
         }
         var results: [ThreadTurnResult] = []
+        var current = retainingIDs.isEmpty ? [:] : previous.filter { retainingIDs.contains($0.key) }
+        current.reserveCapacity(rows.count)
         for activity in rows {
-            let prior = previous[activity.id]
-            let waitingForInput = activity.isWaitingForApproval || !activity.pendingRequests.isEmpty
-            let becameIdle = prior?.isRunning == true && activity.runtime == "idle" && !activity.isRunning
+            let prior = current.updateValue(activity, forKey: activity.id) ?? previous[activity.id]
             if let turn = activity.latestTurn {
                 let key = activity.id + ":" + turn.id
+                if turn.status == "inProgress" && savedTurns[key]?.running == true { continue }
                 let sameTurn = prior?.latestTurn?.id == turn.id
+                // After pruning, replaying both halves of an old lifecycle is
+                // not new evidence. A still-observed long task remains eligible.
+                if turn.status == "inProgress", savedTurns[key] == nil,
+                   !(sameTurn && prior?.latestTurn?.status == "inProgress"),
+                   turn.startedAtMs > 0, turn.startedAtMs <= expiredCompletionThrough * 1000,
+                   activity.updatedAt <= expiredCompletionThrough {
+                    current.removeValue(forKey: activity.id)
+                    continue
+                }
                 let observedRunningTurn = sameTurn
                     && prior?.latestTurn?.status == "inProgress"
                     || ((activity.unread || sameTurn) && savedTurns[key]?.running == true)
@@ -220,32 +278,28 @@ struct CompletionTracker {
                 let observedTurn = observedRunningTurn || firstObservedRecentTerminalTurn
                 // Runtime and turn patches can arrive separately. An outstanding
                 // request is not completion, even if a terminal turn is present.
+                let waitingForInput = activity.isWaitingForApproval || !activity.pendingRequests.isEmpty
                 let terminalResolved = !waitingForInput && (turn.status != "completed" || !activity.isRunning)
                 if observedTurn, terminalResolved, let result = recordTerminal(activity, now: now) {
                     results.append(result)
                 }
-                let notified = notifiedTurnIDs[activity.id, default: []].contains(turn.id)
+                let notified = savedTurns[key]?.notified == true
                 // Preserve observed work until the conflicting input/runtime
                 // state clears, so an open (already-read) chat still notifies once.
                 let running = turn.status == "inProgress"
                     || (!notified && observedTurn
                         && !terminalResolved && ["completed", "failed"].contains(turn.status))
-                if savedTurns[key]?.running != running || savedTurns[key]?.notified != notified {
-                    savedTurns[key] = TurnRecord(thread: activity.id, turn: turn.id, running: running,
-                                                 notified: notified, savedAt: now)
-                    needsPersistence = true
+                if savedTurns[key]?.running != running {
+                    remember(TurnRecord(thread: activity.id, turn: turn.id, running: running,
+                                        notified: notified, savedAt: now), key: key)
                 }
-            } else if becameIdle, prior?.latestTurn == nil {
+            } else if prior?.latestTurn == nil, prior?.isRunning == true,
+                      activity.runtime == "idle", !activity.isRunning {
                 results.append(ThreadTurnResult(activity: activity, kind: .completed))
             }
-            previous[activity.id] = activity
         }
-        previous = previous.filter { id, _ in retainingIDs.contains(id) || rows.contains(where: { $0.id == id }) }
-        let retainedTurns = savedTurns.filter { now.timeIntervalSince($0.value.savedAt) < 30 * 86400 }
-        if retainedTurns.count != savedTurns.count {
-            savedTurns = retainedTurns
-            needsPersistence = true
-        }
+        previous = current
+        if now >= nextExpiry { pruneExpired(at: now) }
         // Encoding the same dictionary can reorder JSON keys and trigger a new
         // preferences write on every stream patch. Persist actual record changes;
         // keep the flag set if encoding fails so a later update can retry.
@@ -276,7 +330,12 @@ struct AttentionTracker {
     }
     private var previous: [String: State] = [:]
     private var nextFallbackDeadline: TimeInterval?
+    private let preferences: ThreadNotificationPreferences
     var hasPendingFallback: Bool { nextFallbackDeadline != nil }
+
+    init(preferences: ThreadNotificationPreferences = .shared) {
+        self.preferences = preferences
+    }
 
     func pollTimeout(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Int32 {
         guard let deadline = nextFallbackDeadline else { return 1000 }
@@ -330,9 +389,13 @@ struct AttentionTracker {
                     state.fallbackDeadline = now + 0.5
                 }
                 if let deadline = state.fallbackDeadline, now >= deadline {
-                    events.append(ThreadAttentionEvent(activity: activity, kind: .approval))
                     state.fallbackDeadline = nil
-                    state.unidentifiedFallback = true
+                    // A suppressed generic alert cannot stand in for a late
+                    // app approval, which has its own notification preference.
+                    if preferences.permitsApprovalFallback(activity) {
+                        events.append(ThreadAttentionEvent(activity: activity, kind: .approval))
+                        state.unidentifiedFallback = true
+                    }
                 }
                 state.waitingForApproval = true
             } else {
@@ -423,6 +486,12 @@ struct ThreadActivityReadReceipts {
     /// the PlusCodex menu. Keep the timestamp guard so a stale unread snapshot
     /// cannot immediately restore the row after the read-state event.
     mutating func acknowledgeExternally(_ activity: ThreadActivity) {
+        if let pending = pendingCompletions[activity.id]?.latestTurn, activity.latestTurn?.id != pending.id {
+            // A receipt naming a later turn also retires the older row. The
+            // receipt's delivery timestamp alone cannot establish that order.
+            guard let newer = activity.latestTurn, pending.startedAtMs > 0,
+                  newer.startedAtMs > pending.startedAtMs else { return }
+        }
         acknowledge(activity)
     }
 
@@ -491,12 +560,16 @@ final class ThreadActivityMonitor {
     private var historyRollout = CodexRolloutActivity()
     private var resumeRollout = CodexRolloutActivity()
     private var resumedIDs: Set<String> = []
+    private static let resumedHistoryKey = "codexResumedChats.v1"
+    private lazy var resumedHistory = Set(defaults.stringArray(forKey: Self.resumedHistoryKey) ?? [])
     private var completionTracker = CompletionTracker()
     private let accountLock = NSLock()
     private var requestedAccount: String?
     private var activeAccount: String?
     private var requestedPrincipal: CodexActivityPrincipal?
     private var activePrincipal: CodexActivityPrincipal?
+    private var apiKeyScope: String?
+    private var apiKeyTitleIDs = Set<String>()
     private var requestedGeneration: UInt64 = 0
     private var activeGeneration: UInt64 = 0
     private var lastRequestedPrincipal: CodexActivityPrincipal?
@@ -504,6 +577,9 @@ final class ThreadActivityMonitor {
     private var activeIdentityGeneration: UInt64 = 0
     private var requestedLegacyNotBefore: Date?
     private var legacyHistoryNotBefore: Date?
+    private let defaults: UserDefaults
+    private static let historySessionKey = "codexHistorySession.v1"
+    private var verifiedRevision: CodexAuthRevision?
     private typealias AccountEvent = (ThreadActivityMonitor) -> Void
     // Two normal quota polls cover a brief account/read gap. A long outage
     // must not accumulate closures or replay old banners when it ends.
@@ -512,23 +588,48 @@ final class ThreadActivityMonitor {
     private let eventClock: () -> Date
     private var deferredEvents: [(expires: Date, deliver: AccountEvent)] = []
     private var awaitingSince: [String: Date] = [:]
-    func selectAccount(_ account: String?, principal: CodexActivityPrincipal? = nil) {
+    func selectAccount(_ account: String?, principal: CodexActivityPrincipal? = nil,
+                       authRevision: CodexAuthRevision? = nil) {
         accountLock.lock()
+        let now = eventClock()
         if requestedAccount != account || requestedPrincipal != principal { requestedGeneration &+= 1 }
         // Missing optional metadata suspends history reads, but is not a new
         // identity. Remember real switches even if A -> B -> A occurs between polls.
         let emailChanged = requestedAccount != account
-        if emailChanged || (principal != nil && principal != lastRequestedPrincipal) {
-            if requestedAccount != nil && (emailChanged || lastRequestedPrincipal != nil) {
-                requestedLegacyNotBefore = Date()
+        let identityChanged = emailChanged || (principal != nil && principal != lastRequestedPrincipal)
+        if identityChanged {
+            if requestedLegacyNotBefore != nil || (requestedAccount != nil && emailChanged) {
+                requestedLegacyNotBefore = now
             }
             requestedIdentityGeneration &+= 1
             deferredEvents.removeAll()
             lastRequestedPrincipal = principal
         }
+        if let account, let principal, identityChanged || verifiedRevision != authRevision {
+            // Desktop can outlive a login switch while PlusCodex is quit.
+            // Reuse an earlier window only for the same verified workspace
+            // and unchanged login file. No tokens, titles or email are saved.
+            let key = Self.historySessionKey
+            if let signature = authRevision?.fileSignature {
+                let scope = ThreadRecordScope.activityAccount(account, principal)
+                let fingerprint = ThreadRecordScope.key("\(scope):\(signature)")
+                if requestedLegacyNotBefore == nil, let saved = defaults.dictionary(forKey: key),
+                   saved["fingerprint"] as? String == fingerprint,
+                   let since = saved["since"] as? Date, since <= now {
+                    requestedLegacyNotBefore = since
+                }
+                defaults.set(["fingerprint": fingerprint, "since": requestedLegacyNotBefore ?? now], forKey: key)
+            } else {
+                defaults.removeObject(forKey: key)
+            }
+            requestedLegacyNotBefore = requestedLegacyNotBefore ?? now
+            verifiedRevision = authRevision
+        } else if account == nil {
+            defaults.removeObject(forKey: Self.historySessionKey)
+            verifiedRevision = nil
+        }
         requestedAccount = account
         requestedPrincipal = principal
-        let now = eventClock()
         deferredEvents.removeAll { $0.expires <= now }
         let ready = principal == nil ? [] : deferredEvents
         if !ready.isEmpty { deferredEvents.removeAll() }
@@ -544,6 +645,7 @@ final class ThreadActivityMonitor {
         let expires = eventClock().addingTimeInterval(Self.deferredLifetime)
         RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) { [weak self] in
             guard let self else { return }
+            self.onValidateCodexLogin?()
             self.accountLock.lock()
             let current = identity == self.requestedIdentityGeneration
             let suspended = self.requestedAccount != nil && self.requestedPrincipal == nil
@@ -574,6 +676,7 @@ final class ThreadActivityMonitor {
         let principal = requestedPrincipal
         let generation = requestedGeneration
         let recordPrincipal = lastRequestedPrincipal
+        let sessionOnly = recordPrincipal == .apiKey && verifiedRevision?.fileSignature == nil
         let identityGeneration = requestedIdentityGeneration
         let boundary = requestedLegacyNotBefore
         accountLock.unlock()
@@ -591,9 +694,12 @@ final class ThreadActivityMonitor {
         historyRollout = CodexRolloutActivity()
         resumeRollout = CodexRolloutActivity()
         resumedIDs.removeAll()
+        apiKeyScope = nil
+        apiKeyTitleIDs.removeAll()
         if let account, let recordPrincipal {
             let scope = ThreadRecordScope.activityAccount(account, recordPrincipal)
-            completionTracker = CompletionTracker(defaults: .standard, account: scope)
+            if recordPrincipal == .apiKey { apiKeyScope = scope }
+            completionTracker = CompletionTracker(defaults: sessionOnly ? nil : defaults, account: scope)
         } else {
             completionTracker = CompletionTracker()
         }
@@ -609,20 +715,26 @@ final class ThreadActivityMonitor {
         requestSlots.removeAll()
         followed.removeAll()
         pendingReadActivities.removeAll()
+        historyReadIDs.removeAll()
         snapshotRequests.removeAll()
     }
     private var attentionTracker = AttentionTracker()
     private var pendingReadActivities: [String: ThreadActivity] = [:]
+    private var historyReadIDs = Set<String>()
     private var awaitingSnapshots = Set<String>()
     private var lastReadRefresh = Date.distantPast
+    var onValidateCodexLogin: (() -> Void)?
     var onArchive: ((String) -> Void)?
     var onCompletion: ((ThreadActivity) -> Void)?
     var onFailure: ((ThreadActivity) -> Void)?
     var onAttention: ((ThreadAttentionEvent) -> Void)?
     var onRead: ((ThreadActivity) -> Void)?
     var onCompatibilityChanged: ((Bool) -> Void)?
+    private var reportingIncompatibility = false
 
-    init(eventClock: @escaping () -> Date = Date.init, onUpdate: @escaping ([ThreadActivity], Bool) -> Void) {
+    init(defaults: UserDefaults = .standard, eventClock: @escaping () -> Date = Date.init,
+         onUpdate: @escaping ([ThreadActivity], Bool) -> Void) {
+        self.defaults = defaults
         self.eventClock = eventClock
         self.onUpdate = onUpdate
     }
@@ -872,8 +984,11 @@ final class ThreadActivityMonitor {
                 usingHistoryFallback = false
                 publish(connected: false)
                 if case ActivityError.protocolMismatch = error {
-                    RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) { self.onCompatibilityChanged?(true) }
-                    CFRunLoopWakeUp(CFRunLoopGetMain())
+                    if !reportingIncompatibility {
+                        reportingIncompatibility = true
+                        RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) { self.onCompatibilityChanged?(true) }
+                        CFRunLoopWakeUp(CFRunLoopGetMain())
+                    }
                     NSLog("PlusCodex activity monitor: unsupported IPC protocol or database schema; retrying in 60 seconds")
                     Thread.sleep(forTimeInterval: 60)
                 } else {
@@ -928,7 +1043,12 @@ final class ThreadActivityMonitor {
                                   now: Date = Date()) {
         // Finish the same poll with owned IPC turn recovery and a single menu update.
         defer { refreshConnectedTurns(home: home) }
-        guard let state, let account = activeAccount, let principal = activePrincipal else { return }
+        // Only a successful history read in this poll can renew the hint.
+        // This also covers a chat moving from resumed history to an IPC subscription.
+        for id in resumedIDs where activities[id]?.isQuietHistoryTurn == true {
+            activities[id]?.isQuietHistoryTurn = false
+        }
+        guard let state, let account = activeAccount, let principal = activePrincipal, principal != .apiKey else { return }
         let generation = activeGeneration
         let recent = (try? CodexHistoryActivity.recentResumeIDs(in: state, principal: principal, now: now)) ?? []
         let previous = resumedIDs.subtracting(followed)
@@ -960,7 +1080,41 @@ final class ThreadActivityMonitor {
         applyHistorySnapshot(snapshot, replacing: previous)
     }
 
-    private func applyHistorySnapshot(_ snapshot: CodexHistoryActivity.Snapshot, replacing resumed: Set<String>? = nil) {
+    private static func resumedChatKey(_ id: String) -> String {
+        // This key is also checked on live IPC patches. Encode the complete
+        // digest at once instead of formatting 32 individual bytes per row.
+        Data(SHA256.hash(data: Data(id.lowercased().utf8))).base64EncodedString()
+    }
+
+    // A chat created by B can be resumed by A. Its creator no longer proves
+    // who ran a turn, even if the rollout disappears or the app restarts.
+    // Unread rows outlive the 30-day notification ledger. Keep only one
+    // digest per shared chat, without storing turns, titles or timestamps.
+    private func rememberResumedChats(_ snapshot: CodexHistoryActivity.Snapshot) {
+        guard !snapshot.resumedIDs.isEmpty, let since = legacyHistoryNotBefore else { return }
+        var changed = false
+        for row in snapshot.activities where snapshot.resumedIDs.contains(row.id) {
+            guard let turn = row.latestTurn, turn.startedAtMs >= since.timeIntervalSince1970 * 1000 else { continue }
+            if resumedIDs.contains(row.id), activities[row.id]?.latestTurn?.id == turn.id { continue }
+            if resumedHistory.insert(Self.resumedChatKey(row.id)).inserted { changed = true }
+        }
+        if changed { defaults.set(Array(resumedHistory), forKey: Self.resumedHistoryKey) }
+    }
+
+    private func isRetiredResume(_ row: ThreadActivity) -> Bool {
+        guard let since = legacyHistoryNotBefore,
+              (row.latestTurn?.startedAtMs ?? 0) < since.timeIntervalSince1970 * 1000,
+              !resumedHistory.isEmpty else { return false }
+        return resumedHistory.contains(Self.resumedChatKey(row.id))
+    }
+
+    private func applyHistorySnapshot(_ input: CodexHistoryActivity.Snapshot, replacing resumed: Set<String>? = nil) {
+        var snapshot = input
+        if let apiKeyScope {
+            for i in snapshot.activities.indices { snapshot.activities[i].apiKeyScope = apiKeyScope }
+            for i in snapshot.previousTurns.indices { snapshot.previousTurns[i].apiKeyScope = apiKeyScope }
+        }
+        rememberResumedChats(snapshot)
         let previous = activities
         let previousResumes = resumedIDs
         let rows = Dictionary(uniqueKeysWithValues: snapshot.activities.map { activity in
@@ -981,6 +1135,14 @@ final class ThreadActivityMonitor {
             awaitingSnapshots.removeAll()
         }
         resumedIDs = snapshot.resumedIDs
+        for (id, readTurn) in snapshot.previousReadTurnIDs {
+            // A read can be published at the same time as the next start,
+            // after we have already delivered the prior completion.
+            guard let row = previous[id], !isRetiredResume(row), row.stateConfirmed, !row.isRunning,
+                  row.latestTurn?.id == readTurn, row.latestTurn?.isTerminal == true,
+                  !historyReadIDs.contains(id), rows[id]?.latestTurn?.id != readTurn else { continue }
+            deliverAccountEvent { $0.onRead?(row) }
+        }
         if !snapshot.previousTurns.isEmpty {
             // History returns terminal turns between the observed and latest IDs in order.
             // Replaying the same final snapshot must not reopen the interval.
@@ -989,6 +1151,7 @@ final class ThreadActivityMonitor {
             var events: [(row: ThreadActivity, outcome: ThreadTurnResult.Kind?, read: Bool)] = []
             let now = Date()
             func record(_ row: ThreadActivity, read: Bool) {
+                guard !isRetiredResume(row) else { return }
                 let outcome = completionTracker.recordTerminal(row, now: now)?.kind
                 if outcome != nil || read { events.append((row, outcome, read)) }
             }
@@ -1020,14 +1183,23 @@ final class ThreadActivityMonitor {
             }
         }
         awaitingSnapshots.formUnion(snapshot.activities.filter { !$0.stateConfirmed }.map(\.id))
-        for row in snapshot.activities where snapshot.readIDs.contains(row.id) {
+        // A completion first seen between polls can still have the previous
+        // turn's read pointer. Only an exact receipt confirms that it was read.
+        var confirmedReads = Set<String>()
+        for row in snapshot.activities {
             let prior = previous[row.id]
-            if prior?.latestTurn?.id != row.latestTurn?.id || prior?.isRunning == true || prior?.unread != false {
-                pendingReadActivities[row.id] = row
+            let alreadyRead = historyReadIDs.contains(row.id) && prior?.latestTurn?.id == row.latestTurn?.id
+            if row.stateConfirmed && snapshot.readIDs.contains(row.id) {
+                if !alreadyRead { pendingReadActivities[row.id] = row }
+                confirmedReads.insert(row.id)
+            } else if alreadyRead && !row.isRunning {
+                // A temporarily missing pointer must not re-acknowledge this turn.
+                confirmedReads.insert(row.id)
             }
         }
+        historyReadIDs = confirmedReads
         // Forget pinned titles too when a later turn no longer verifies.
-        let withdrawn = previousResumes.filter { previous[$0]?.isVisible == true && rows[$0] == nil }
+        let withdrawn = previousResumes.filter { rows[$0] == nil }
         let ids = snapshot.archivedIDs.union(withdrawn)
         if !ids.isEmpty {
             deliverAccountEvent { monitor in
@@ -1136,15 +1308,38 @@ final class ThreadActivityMonitor {
         }
         let database = candidateDatabase
         var statement: OpaquePointer?
-        // IPC has no principal or proof of a resumed user turn. Subscribe only
-        // to exact owners; the history reader separately verifies old chats.
-        let owner = "creator_user_id = ?1 AND creator_account_id = ?2"
-        func bindOwner(_ statement: OpaquePointer?) {
-            let copy = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-            sqlite3_bind_text(statement, 1, principal.userID, -1, copy)
-            sqlite3_bind_text(statement, 2, principal.accountID, -1, copy)
+        // IPC carries no account. Limit API subscriptions to Desktop rows
+        // updated in this session, then check each turn's actual start below.
+        let owner: String
+        switch principal {
+        case .apiKey:
+            guard legacyHistoryNotBefore != nil else { return }
+            owner = CodexHistoryActivity.apiKeyThread + " AND updated_at >= ?1"
+        case .chatGPT:
+            owner = "creator_user_id = ?1 AND creator_account_id = ?2"
         }
-        let sql = "SELECT id FROM threads WHERE archived = 0 AND \(owner) ORDER BY recency_at_ms DESC LIMIT 100"
+        func bindOwner(_ statement: OpaquePointer?) {
+            switch principal {
+            case .apiKey:
+                if let since = legacyHistoryNotBefore {
+                    sqlite3_bind_double(statement, 1, floor(since.timeIntervalSince1970))
+                }
+            case let .chatGPT(userID, accountID):
+                let copy = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+                sqlite3_bind_text(statement, 1, userID, -1, copy)
+                sqlite3_bind_text(statement, 2, accountID, -1, copy)
+            }
+        }
+        let creationTime = principal == .apiKey ? CodexHistoryActivity.creationTimeColumn(in: database) : "NULL"
+        var confirmedTitles = Set<String>()
+        func checkTitle(_ id: String, _ statement: OpaquePointer?, _ column: Int32) {
+            guard principal == .apiKey, let since = legacyHistoryNotBefore else { return }
+            let created = sqlite3_column_double(statement, column)
+            if created >= since.timeIntervalSince1970 && created <= eventClock().timeIntervalSince1970 + 5 {
+                confirmedTitles.insert(id)
+            }
+        }
+        let sql = "SELECT id, \(creationTime) FROM threads WHERE archived = 0 AND \(owner) ORDER BY recency_at_ms DESC LIMIT 100"
         guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else { throw ActivityError.protocolMismatch }
         defer { sqlite3_finalize(statement) }
         bindOwner(statement)
@@ -1153,7 +1348,10 @@ final class ThreadActivityMonitor {
         while step == SQLITE_ROW {
             if let value = sqlite3_column_text(statement, 0) {
                 let id = String(cString: value)
-                if UUID(uuidString: id) != nil { candidates.insert(id) }
+                if UUID(uuidString: id) != nil {
+                    candidates.insert(id)
+                    checkTitle(id, statement, 1)
+                }
             }
             step = sqlite3_step(statement)
         }
@@ -1161,7 +1359,7 @@ final class ThreadActivityMonitor {
         // The top-100 query cannot prove that an older row was archived.
         // Resolve each retained row by ID before removing it.
         var retained: OpaquePointer?
-        guard sqlite3_prepare_v2(database, "SELECT archived, (\(owner)) FROM threads WHERE id = ?3", -1, &retained, nil) == SQLITE_OK else {
+        guard sqlite3_prepare_v2(database, "SELECT archived, (\(owner)), \(creationTime) FROM threads WHERE id = ?3", -1, &retained, nil) == SQLITE_OK else {
             throw ActivityError.protocolMismatch
         }
         defer { sqlite3_finalize(retained) }
@@ -1185,8 +1383,10 @@ final class ThreadActivityMonitor {
                 awaitingSnapshots.remove(id)
             } else if activities[id]?.isVisible == true {
                 candidates.insert(id)
+                checkTitle(id, retained, 2)
             }
         }
+        apiKeyTitleIDs = confirmedTitles
         for id in followed.subtracting(candidates) {
             try follow(id, enabled: false)
             activities.removeValue(forKey: id)
@@ -1293,6 +1493,10 @@ final class ThreadActivityMonitor {
         if type == "response", method == "initialize",
            let result = message["result"] as? [String: Any], let id = result["clientId"] as? String {
             clientID = id
+            // A new socket must supply its own evidence for rows retained from history.
+            for (key, row) in activities where row.isQuietHistoryTurn {
+                activities[key]?.isQuietHistoryTurn = false
+            }
             publish(connected: true)
             return
         }
@@ -1347,6 +1551,7 @@ final class ThreadActivityMonitor {
               let revision = change["revision"] as? Int,
               let owner = message["sourceClientId"] as? String else { return }
         let revisionChanged = owners[id] != owner || revisions[id] != revision
+        let canShowTitle = activePrincipal != .apiKey || apiKeyTitleIDs.contains(id)
         if change["type"] as? String == "snapshot",
            let state = change["conversationState"] as? [String: Any],
            let runtime = state["threadRuntimeStatus"] as? [String: Any], let status = runtime["type"] as? String {
@@ -1354,13 +1559,14 @@ final class ThreadActivityMonitor {
             let turn = Self.latestTurn(in: state)
             requestSlots[id] = requests.count <= Self.maximumRequestSlots
                 ? requests.map { Self.requestSlot($0, turnID: turn?.id) } : nil
-            var activity = ThreadActivity(id: id, title: state["title"] as? String ?? L10n.text("Codex 채팅"),
+            let title = (canShowTitle ? state["title"] as? String : nil) ?? L10n.text("Codex 채팅")
+            var activity = ThreadActivity(id: id, title: title,
                 runtime: status,
                 activeFlags: runtime["activeFlags"] as? [String] ?? [],
                 pendingRequests: Self.pendingRequests(in: requests, turnID: turn?.id),
                 latestTurn: turn,
                 unread: state["hasUnreadTurn"] as? Bool ?? false,
-                updatedAt: state["updatedAt"] as? Double ?? 0)
+                updatedAt: state["updatedAt"] as? Double ?? 0, apiKeyScope: apiKeyScope)
             // A replay of the old running snapshot carries the pre-completion
             // unread bit. A dedicated read event or a terminal snapshot wins.
             if let recovered = recoveredTurns[id], recovered.id == activity.latestTurn?.id,
@@ -1410,7 +1616,7 @@ final class ThreadActivityMonitor {
                         refreshPendingRequests = true
                     }
                 }
-                if key == "title", path.count == 1, let title = value as? String { activities[id]?.title = title }
+                if canShowTitle, key == "title", path.count == 1, let title = value as? String { activities[id]?.title = title }
                 if key == "hasUnreadTurn", path.count == 1 {
                     guard let unread = value as? Bool else { continue }
                     activities[id]?.unread = unread
@@ -1482,8 +1688,24 @@ final class ThreadActivityMonitor {
         } else {
             return
         }
+        if activePrincipal == .apiKey, !isCurrentAPIKeyTurn(activities[id]?.latestTurn) {
+            // A read, rename or late completion can make a pre-login thread
+            // recent. Do not expose its title, requests, or read receipt.
+            activities[id] = nil
+            pendingReadActivities[id] = nil
+            requestSlots[id] = nil
+            turnProbes[id] = nil
+            recoveredTurns[id] = nil
+            awaitingSnapshots.insert(id)
+        }
         if let row = activities[id] { observeStreamTurn(row, revisionChanged: revisionChanged) }
         publish(connected: true)
+    }
+
+    private func isCurrentAPIKeyTurn(_ turn: ThreadTurnState?) -> Bool {
+        guard let since = legacyHistoryNotBefore, let turn, !turn.id.isEmpty else { return false }
+        return turn.startedAtMs >= since.timeIntervalSince1970 * 1000
+            && turn.startedAtMs <= (eventClock().timeIntervalSince1970 + 5) * 1000
     }
 
     func testHookReceive(_ message: [String: Any], following id: String) throws -> ThreadActivity? {
@@ -1506,11 +1728,13 @@ final class ThreadActivityMonitor {
         let now = Date()
         awaitingSince = awaitingSince.filter { awaitingSnapshots.contains($0.key) }
         for id in awaitingSnapshots where awaitingSince[id] == nil { awaitingSince[id] = now }
-        if connected {
+        if connected && reportingIncompatibility {
+            reportingIncompatibility = false
             RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) { self.onCompatibilityChanged?(false) }
+            CFRunLoopWakeUp(CFRunLoopGetMain())
         }
         let reported = recoveredTurns.isEmpty ? activities : activities.mapValues(reportedActivity)
-        let confirmed = reported.values.filter { !awaitingSnapshots.contains($0.id) }
+        let confirmed = reported.values.filter { !awaitingSnapshots.contains($0.id) && !isRetiredResume($0) }
         let results = completionTracker.update(confirmed, connected: connected, retainingIDs: awaitingSnapshots)
         if !results.isEmpty {
             deliverAccountEvent { monitor in
@@ -1529,7 +1753,7 @@ final class ThreadActivityMonitor {
             }
         }
         let readActivities = pendingReadActivities.values.map(reportedActivity).filter {
-            !awaitingSnapshots.contains($0.id) && $0.stateConfirmed && !$0.hasUnfinishedIdleTurn
+            !awaitingSnapshots.contains($0.id) && $0.stateConfirmed && !$0.hasUnfinishedIdleTurn && !isRetiredResume($0)
         }
         pendingReadActivities.removeAll()
         if !readActivities.isEmpty {
@@ -1538,10 +1762,13 @@ final class ThreadActivityMonitor {
             }
         }
         let rows = reported.values.filter {
-            $0.isVisible && (usingHistoryFallback || ThreadRecoveryPolicy.shouldRetain(waitingSince: awaitingSince[$0.id], now: now))
+            $0.isVisible && !isRetiredResume($0)
+                && (usingHistoryFallback || (connected && $0.isQuietHistoryTurn)
+                    || ThreadRecoveryPolicy.shouldRetain(waitingSince: awaitingSince[$0.id], now: now))
         }.map { activity -> ThreadActivity in
             var row = activity
             row.stateConfirmed = connected && !awaitingSnapshots.contains(row.id)
+            if !connected { row.isQuietHistoryTurn = false }
             return row
         }.sorted {
             if $0.isRunning != $1.isRunning { return $0.isRunning }
@@ -1556,6 +1783,7 @@ final class ThreadActivityMonitor {
         lastConnected = connected
         // Menu tracking uses a separate run-loop mode; deliver updates there as well.
         RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) {
+            self.onValidateCodexLogin?()
             guard self.accountIsCurrent(account, generation: generation) else { return }
             self.onUpdate(rows, connected)
         }

@@ -30,9 +30,14 @@ struct QuotaTests {
         let effective = upgraded.effectiveQuota(account: stalePlus)
         assert(effective.primary == nil && effective.secondary?.remaining == 45)
         assert(effective.effectiveQuota(account: stalePlus).windows.count == 1)
-        for plan in ["pro", "pro_5x", "pro_20x", "pro-200", " Pro "] {
-            assert(legacy.codex!.effectiveQuota(account: CodexAccount(email: stalePlus.email, planType: plan)).primary == nil)
+        for plan in ["pro", "pro_5x", "pro_20x", "pro-200", " Pro ", "prolite", "promax",
+                     "PRO100", "pro 200", "Pro 500", "pro_50x"] {
+            let account = CodexAccount(email: stalePlus.email, planType: plan)
+            let resolved = legacy.codex!.effectiveQuota(account: account)
+            precondition(resolved.primary == nil && resolved.secondary?.remaining == 45,
+                         "All recognized Pro names use the same window policy: \(plan)")
         }
+        precondition(legacy.codex!.effectiveQuota(account: .init(email: nil, planType: "product")).primary != nil)
         assert(legacy.codex!.effectiveQuota(account: nil).primary != nil, "Unknown is not Pro")
         var downgraded = upgraded
         downgraded.planType = "plus"
@@ -73,6 +78,81 @@ struct QuotaTests {
         assert(CodexAuthRevision.current(home: authHome, environment: [:]) != firstRevision)
         try FileManager.default.removeItem(at: authFile)
         assert(CodexAuthRevision.current(home: authHome, environment: [:]) == missingRevision)
+        try checkCLI(in: authHome)
         print("PASS: remaining %, bucket selection, missing quota, bounds, labels")
+    }
+
+    private static func checkCLI(in directory: URL) throws {
+        let executable = directory.appendingPathComponent("fixture")
+        func read(_ body: String, onQuota: ((Quota) -> Void)? = nil) throws -> QuotaSnapshot {
+            try Data(("#!/bin/sh\nset -e\n" + body + "\n").utf8).write(to: executable)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+            return try QuotaClient.fetchSnapshot(binary: executable.path, timeout: 0.5, accountTimeout: 0.25, onQuota: onQuota)
+        }
+        let initialize = """
+            read -r request
+            echo '{"id":1,"result":{}}'
+            read -r initialized
+            read -r account
+            case "$account" in *account*read*) ;; *) exit 1 ;; esac
+
+            """
+        let usage = """
+            read -r limits
+            case "$limits" in *account*rateLimits*read*) ;; *) exit 1 ;; esac
+            echo '{"method":"ignore"}'
+            printf '%s' '{"id":3,"result":{"rateLimits":'
+            echo '{"primary":{"usedPercent":32,"windowDurationMins":300}}}}'
+
+            """
+        // API mode must never rely on a limits reply or inherit stale account fields.
+        var deliveries = 0
+        let api = try read(initialize + """
+            echo '{"id":2,"result":{"account":{"type":"apiKey","email":"old@example.invalid","planType":"plus"},"userId":"old","workspaceRouting":{"chatgptAccountId":"old"}}}'
+            """) { quota in
+                precondition(quota.windows.isEmpty)
+                deliveries += 1
+            }
+        precondition(api.account?.isAPIKey == true && api.account?.email == nil && api.account?.planType == nil)
+        precondition(api.accountIdentity == nil && api.activityPrincipal == nil && deliveries == 1)
+        precondition(api.quota.windows.isEmpty && api.rateLimitResetCredits == nil)
+        let noAccount = "echo '{\"id\":2,\"result\":{\"account\":null}}'\n"
+        let stall = "exec /bin/sleep 4"
+        for (input, expected) in [(stall, QuotaError.Stage.initialize), (initialize + noAccount + stall, .usage)] {
+            do {
+                _ = try read(input)
+                preconditionFailure("A stalled read must time out")
+            } catch QuotaError.timedOut(let stage) {
+                precondition(stage == expected)
+                let message = QuotaError.timedOut(stage).localizedDescription
+                precondition(!message.contains("60") && !message.contains("로그인"))
+            }
+        }
+        // Withhold the account response but keep the limits endpoint responsive.
+        let partial = try read(initialize + usage)
+        precondition(partial.account == nil && partial.quota.primary?.remaining == 68)
+        let missing = try read(initialize + "echo '{\"id\":2,\"error\":{\"code\":-32601}}'\n" + usage)
+        precondition(missing.account == nil && missing.quota.primary?.remaining == 68)
+        do {
+            _ = try read(initialize + noAccount + "read -r limits\necho '{\"id\":3,\"error\":{\"code\":-32600}}'")
+            preconditionFailure("A signed-out error must not create an API key session")
+        } catch QuotaError.unavailable { }
+        for (email, expected) in [(" ", nil), ("  Test@Example.Invalid ", "test@example.invalid")] {
+            let snapshot = QuotaSnapshot(quota: partial.quota, account: .init(email: email, planType: "plus"))
+            precondition(snapshot.accountIdentity == expected)
+        }
+        let subscription = try read(initialize + #"echo '{"id":2,"result":{"account":{"type":"chatgpt","email":"user@example.invalid","planType":"plus"}}}'"# + "\n" + usage)
+        precondition(subscription.accountIdentity == "user@example.invalid" && subscription.quota.primary?.remaining == 68)
+        let complete = try read(initialize + #"echo '{"id":2,"result":{"account":{"planType":"promax"}}}'"# + "\n" + usage)
+        precondition(complete.account?.planType == "promax" && complete.quota.primary == nil)
+        for invalid in ["null", "true", "[]"] {
+            do {
+                _ = try read(initialize + noAccount + "read -r limits\necho '{\"id\":3,\"result\":\(invalid)}'")
+                preconditionFailure("Malformed results must never be accepted")
+            } catch QuotaError.unavailable(let message) {
+                precondition(message == L10n.text("Codex 응답을 확인할 수 없습니다."))
+            }
+        }
+        print("PASS: API key without limits, ChatGPT, sign-out, CLI timeouts, partial metadata, split frames and malformed replies")
     }
 }

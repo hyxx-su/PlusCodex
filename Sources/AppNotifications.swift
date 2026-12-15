@@ -11,45 +11,60 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
         let usedPercent: Double
         let plan: String
         let account: String
+        let revision: CodexAuthRevision
         let label: String
         let sound: String
         let observedAt: Date
-        let confirmedAt: Double?
+        var confirmedAt: Double?
     }
 
     private let center = UNUserNotificationCenter.current()
     private let notificationSettings: NotificationSettings
+    private let defaults: UserDefaults
+    private let currentAuthRevision: () -> CodexAuthRevision
     private lazy var autoCleanup = NotificationAutoCleanup(settings: notificationSettings)
     private let readCleanup = ThreadNotificationReadCleanup()
     private let threadPreferences: ThreadNotificationPreferences
     private let resetCreditExpiry: ResetCreditExpiryNotifications
     private var resetTargets: [String: ResetTarget] = [:]
+    private var latestResetCheckAt: Date?
     private(set) var resetSyncInProgress = false
     private let cycleLedger: ResetCycleLedger
     private let resetClock: () -> Date
     private let readPendingResets: (@escaping ([UNNotificationRequest]) -> Void) -> Void
-    private let readResetAuthorization: (@escaping (Bool) -> Void) -> Void
-    private let addReset: (UNNotificationRequest, @escaping (Error?) -> Void) -> Void
+    private let readAuthorization: (@escaping (Bool) -> Void) -> Void
+    private let addNotification: (UNNotificationRequest, @escaping (Error?) -> Void) -> Void
     private let removeReset: ([String]) -> Void
     private let readThreadRequests: (@escaping ([UNNotificationRequest]) -> Void) -> Void
     private let removeThreadRequests: ([String]) -> Void
     private var resetSyncRequested = false
     private var pendingUpdateBuilds = Set<String>()
+    private var updateAuthorizationGeneration = 0
+    private var pendingQuotaCheck: UUID?
     var onUpdateNotificationOpened: (() -> Void)?
+    var onValidateCodexLogin: (() -> Void)?
     enum CodexBannerAccount: Equatable {
         case unresolved, signedOut
-        case workspace(String, generation: UUID, verified: Bool)
+        case workspace(String, generation: UUID, verified: Bool, apiKey: Bool = false)
 
         var scope: String? {
-            if case let .workspace(scope, _, _) = self { return scope }
+            if case let .workspace(scope, _, _, _) = self { return scope }
             return nil
         }
         var generation: UUID? {
-            if case let .workspace(_, generation, _) = self { return generation }
+            if case let .workspace(_, generation, _, _) = self { return generation }
             return nil
+        }
+        var isAPIKey: Bool {
+            if case .workspace(_, _, _, true) = self { return true }
+            return false
         }
     }
     private var codexAccount = CodexBannerAccount.unresolved
+    private var quotaAccountSuspended: Bool {
+        if case let .workspace(_, _, verified, apiKey) = codexAccount { return !verified || apiKey }
+        return codexAccount == .signedOut
+    }
     // On A/B/A the OS can still return A's banners from before it was left.
     private var retiredWorkspaces: Set<String> = []
     private var loggedOutSinceLaunch = false
@@ -66,10 +81,16 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
         }
         if next == .signedOut { loggedOutSinceLaunch = true }
         codexAccount = next
-        if loginChanged || next == .signedOut {
+        // The quota email alone cannot distinguish two workspaces of the same user.
+        if quotaAccountSuspended || loginChanged {
+            pendingQuotaCheck = nil
+            resetTargets.removeAll()
+            latestResetCheckAt = nil
+        }
+        if loginChanged || next == .signedOut || (next.isAPIKey && !old.isAPIKey) {
             removeStaleCodexNotifications()
         }
-        if case .workspace(_, _, true) = next {
+        if case .workspace(_, _, true, _) = next {
             let retries = suspendedRetries
             suspendedRetries.removeAll()
             for retry in retries { retry() }
@@ -87,8 +108,11 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
          removeReset: (([String]) -> Void)? = nil,
          readThreadRequests: ((@escaping ([UNNotificationRequest]) -> Void) -> Void)? = nil,
          removeThreadRequests: (([String]) -> Void)? = nil,
-         addThreadRequest: ((UNNotificationRequest, @escaping (Error?) -> Void) -> Void)? = nil) {
+         addThreadRequest: ((UNNotificationRequest, @escaping (Error?) -> Void) -> Void)? = nil,
+         currentAuthRevision: @escaping () -> CodexAuthRevision = { CodexAuthRevision.current() }) {
         notificationSettings = settings
+        defaults = resetDefaults
+        self.currentAuthRevision = currentAuthRevision
         self.threadPreferences = threadPreferences
         resetCreditExpiry = ResetCreditExpiryNotifications(settings: settings)
         cycleLedger = ResetCycleLedger(defaults: resetDefaults)
@@ -96,12 +120,12 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
         self.readPendingResets = readPendingResets ?? { completion in
             UNUserNotificationCenter.current().getPendingNotificationRequests(completionHandler: completion)
         }
-        self.readResetAuthorization = readResetAuthorization ?? { completion in
+        readAuthorization = readResetAuthorization ?? { completion in
             UNUserNotificationCenter.current().getNotificationSettings {
                 completion($0.authorizationStatus == .authorized || $0.authorizationStatus == .provisional)
             }
         }
-        self.addReset = addReset ?? { request, completion in
+        addNotification = addReset ?? { request, completion in
             NotificationDelivery.shared.add(request, duration: settings.notificationPlaybackDuration, completion: completion)
         }
         self.removeReset = removeReset ?? Self.removeRequests
@@ -120,11 +144,13 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
 
     func updateAvailable(version: String, build: String) {
         guard notificationSettings.isEnabled(.update) else { return }
-        center.getNotificationSettings { [weak self] settings in
-            guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
+        let generation = updateAuthorizationGeneration
+        readAuthorization { [weak self] authorized in
+            guard authorized else { return }
             DispatchQueue.main.async {
                 guard let self,
-                      UserDefaults.standard.string(forKey: "notifiedUpdateBuild") != build,
+                      self.notificationSettings.isEnabled(.update), self.updateAuthorizationGeneration == generation,
+                      self.defaults.string(forKey: "notifiedUpdateBuild") != build,
                       self.pendingUpdateBuilds.insert(build).inserted else { return }
                 let content = UNMutableNotificationContent()
                 content.title = L10n.text("PlusCodex 새 업데이트")
@@ -132,32 +158,47 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
                 content.sound = self.notificationSettings.sound
                 content.userInfo = ["updateAvailable": true]
                 // Persist only after successful submission; failures may retry on the next check.
-                NotificationDelivery.shared.add(UNNotificationRequest(identifier: "update-\(build)", content: content, trigger: nil), duration: self.notificationSettings.notificationPlaybackDuration) { error in
+                self.addNotification(UNNotificationRequest(identifier: "update-\(build)", content: content, trigger: nil)) { error in
                     DispatchQueue.main.async {
                         self.pendingUpdateBuilds.remove(build)
                         if let error {
                             NSLog("PlusCodex update notification: %@", error.localizedDescription)
                         } else {
-                            UserDefaults.standard.set(build, forKey: "notifiedUpdateBuild")
+                            self.defaults.set(build, forKey: "notifiedUpdateBuild")
                         }
                     }
                 }
             }
         }
     }
-    private var alertTracker: QuotaAlertTracker = {
-        guard let data = UserDefaults.standard.data(forKey: "quotaAlertState"),
+    private lazy var alertTracker: QuotaAlertTracker = {
+        guard let data = defaults.data(forKey: "quotaAlertState"),
               let value = try? JSONDecoder().decode(QuotaAlertTracker.self, from: data) else { return QuotaAlertTracker() }
         return value
     }()
 
-    func checkThresholds(_ quota: Quota, account: CodexAccount?) {
-        guard notificationSettings.isEnabled(.quota) else { return }
-        center.getNotificationSettings { [weak self] settings in
-            guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
+    func checkThresholds(_ quota: Quota, account: CodexAccount?, requestStartedAt: Date? = nil) {
+        // A newer snapshot, including a missing account/read, retires the previous check.
+        pendingQuotaCheck = nil
+        let now = resetClock()
+        let observedAt = requestStartedAt ?? now
+        guard notificationSettings.isEnabled(.quota), !quotaAccountSuspended,
+              QuotaSnapshot.isFresh(requestStartedAt: observedAt, now: now),
+              let email = account?.email?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty else { return }
+        let check = UUID()
+        let revision = currentAuthRevision()
+        pendingQuotaCheck = check
+        readAuthorization { [weak self] authorized in
+            guard authorized else { return }
             DispatchQueue.main.async {
-                guard let self else { return }
-                let alerts = self.alertTracker.update(quota, account: account?.email, planType: account?.planType)
+                guard let self, self.pendingQuotaCheck == check,
+                      self.notificationSettings.isEnabled(.quota), !self.quotaAccountSuspended,
+                      self.currentAuthRevision() == revision else { return }
+                self.pendingQuotaCheck = nil
+                let now = self.resetClock()
+                guard QuotaSnapshot.isFresh(requestStartedAt: observedAt, now: now) else { return }
+                let alerts = self.alertTracker.update(quota, account: email, now: now, planType: account?.planType,
+                                                      workspace: self.codexAccount.scope)
                 self.saveAlertState()
                 for alert in alerts {
                     let content = UNMutableNotificationContent()
@@ -167,12 +208,16 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
                         ? L10n.text("남은 사용량이 0%입니다. 초기화 시간을 확인하세요.")
                         : L10n.text("사용량이 얼마 남지 않았습니다. PlusCodex에서 현재 잔여량과 초기화 시간을 확인하세요.")
                     content.sound = self.notificationSettings.sound
-                    NotificationDelivery.shared.add(UNNotificationRequest(identifier: "quota-\(UUID().uuidString)", content: content, trigger: nil), duration: self.notificationSettings.notificationPlaybackDuration) { error in
-                        if let error {
-                            NSLog("PlusCodex quota notification: %@", error.localizedDescription)
-                            DispatchQueue.main.async {
+                    let request = UNNotificationRequest(identifier: "quota-\(UUID().uuidString)", content: content, trigger: nil)
+                    self.addNotification(request) { error in
+                        DispatchQueue.main.async {
+                            if let error {
+                                NSLog("PlusCodex quota notification: %@", error.localizedDescription)
                                 self.alertTracker.retry(alert)
                                 self.saveAlertState()
+                            } else if !self.allows(request, for: .storage) {
+                                // The API-mode cleanup snapshot may predate this successful add.
+                                self.removeThreadRequests([request.identifier])
                             }
                         }
                     }
@@ -183,28 +228,23 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
 
     private func saveAlertState() {
         if let data = try? JSONEncoder().encode(alertTracker) {
-            UserDefaults.standard.set(data, forKey: "quotaAlertState")
+            defaults.set(data, forKey: "quotaAlertState")
         }
     }
 
-    func start(requestAuthorization: Bool = true) {
+    func start() {
         center.delegate = self
         removeStaleCodexNotifications()
         autoCleanup.synchronize()
         resetCreditExpiry.start()
         // Cancel legacy timers even when the first fetch fails or the app is offline.
         reconcileResets()
-        guard requestAuthorization,
-              notificationSettings.anyEnabled || threadPreferences.hasEnabledOverrides else { return }
-        center.requestAuthorization(options: [.alert, .sound]) { _, error in
-            if let error { NSLog("PlusCodex notification authorization: %@", error.localizedDescription) }
-        }
     }
 
     private func threadUserInfo(_ activity: ThreadActivity) -> [String: Any] {
         var info: [String: Any] = ["threadID": activity.id, "threadProvider": activity.provider.rawValue]
         if activity.provider == .codex {
-            if case let .workspace(scope, generation, true) = codexAccount {
+            if case let .workspace(scope, generation, true, _) = codexAccount {
                 info["codexWorkspace"] = scope
                 info["codexActivitySession"] = generation.uuidString
             } else {
@@ -229,7 +269,8 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func completed(_ activity: ThreadActivity) {
-        guard activity.id != CodexWakeSettings().threadID else { return }
+        if activity.provider == .codex, !codexAccount.isAPIKey,
+           activity.id == CodexWakeSettings(defaults: defaults).threadID { return }
         guard isThreadNotificationEnabled(.completion, scope: ThreadNotificationPreferences.scope(for: activity)) else { return }
         let content = UNMutableNotificationContent()
         NotificationIconProvider.apply(to: content, provider: activity.provider)
@@ -296,33 +337,44 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func scheduleResets(_ quota: Quota, account: CodexAccount?, requestStartedAt: Date? = nil) {
-        let observedAt = requestStartedAt ?? resetClock()
-        let age = resetClock().timeIntervalSince(observedAt)
-        // A slow or out-of-order response must not replace a newer baseline.
-        guard age.isFinite, age >= 0, age <= 60,
-              resetTargets.values.allSatisfy({ observedAt >= $0.observedAt }) else { return }
+        let now = resetClock()
+        let observedAt = requestStartedAt ?? now
+        // A timeout or a stale server deadline can leave the baseline older than the last check.
+        guard QuotaSnapshot.isFresh(requestStartedAt: observedAt, now: now),
+              latestResetCheckAt.map({ observedAt >= $0 }) ?? true else { return }
+        latestResetCheckAt = observedAt
         let quota = quota.effectiveQuota(account: account)
         let plan = quota.resolvedPlan(fallback: account?.planType)?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let previous = resetTargets
         resetTargets.removeAll()
-        if notificationSettings.isEnabled(.reset),
+        if notificationSettings.isEnabled(.reset), !quotaAccountSuspended,
            let email = account?.email?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
-            let accountScope = email.lowercased()
+            let accountScope = ThreadRecordScope.quotaAccount(email.lowercased(), workspace: codexAccount.scope)
+            let revision = currentAuthRevision()
             for (name, window) in [("primary", quota.primary), ("secondary", quota.secondary)] {
                 guard let window, let timestamp = window.resetsAt, timestamp.isFinite,
                       window.usedPercent.isFinite, (0...100).contains(window.usedPercent),
                       timestamp > 0, timestamp < Date.distantFuture.timeIntervalSince1970,
                       let minutes = window.windowDurationMins, minutes > 0 else { continue }
                 let duration = TimeInterval(minutes) * 60
-                let prior = previous[name]
+                let prior = previous[name].flatMap { target in
+                    target.account == accountScope && target.revision == revision
+                        && target.windowDuration == duration && target.plan == plan ? target : nil
+                }
+                // While the server still reports the expired cycle, its usage can already
+                // belong to the new one. Keep only a matching pre-boundary observation.
+                guard timestamp > now.timeIntervalSince1970 else {
+                    if prior?.timestamp == timestamp { resetTargets[name] = prior }
+                    continue
+                }
                 var confirmedAt: Double?
-                if let prior, prior.account == accountScope, prior.windowDuration == duration, prior.plan == plan {
+                if let prior {
                     // A request spanning the boundary cannot validate the reset.
                     // Keep its original deadline so the next post-boundary fetch can.
                     if observedAt.timeIntervalSince1970 < prior.timestamp,
                        Self.isPreviousCycleDue(pendingAt: prior.timestamp, latestAt: timestamp,
-                                               now: resetClock().timeIntervalSince1970,
+                                               now: now.timeIntervalSince1970,
                                                windowDuration: duration) {
                         resetTargets[name] = prior
                         continue
@@ -341,7 +393,7 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
                 // Nonempty usage must fall as well; an unused window stays at zero.
                 resetTargets[name] = ResetTarget(timestamp: timestamp, windowDuration: duration,
                     usedPercent: window.usedPercent, plan: plan,
-                    account: accountScope,
+                    account: accountScope, revision: revision,
                     label: window.displayLabel(planType: quota.resolvedPlan(fallback: account?.planType),
                                                isPrimary: name == "primary"),
                     sound: resetSoundSignature, observedAt: observedAt, confirmedAt: confirmedAt)
@@ -350,7 +402,24 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
         reconcileResets()
     }
 
+    // Only a timed-out fetch under the same login may retain a pre-boundary comparison.
+    // A previous authorization or credit snapshot must never survive the failure.
+    func resetFetchTimedOut() {
+        let now = resetClock()
+        latestResetCheckAt = now
+        let revision = currentAuthRevision()
+        resetTargets = resetTargets.filter { _, target in
+            target.revision == revision && now.timeIntervalSince1970 - target.timestamp <= 300
+        }
+        for name in Self.resetNames { resetTargets[name]?.confirmedAt = nil }
+        pendingQuotaCheck = nil
+        invalidateResetCreditExpiry()
+        reconcileResets()
+    }
+
     func invalidateResetAccount() {
+        pendingQuotaCheck = nil
+        latestResetCheckAt = nil
         resetTargets.removeAll()
         invalidateResetCreditExpiry()
         reconcileResets()
@@ -358,7 +427,13 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
 
     func scheduleResetCreditExpiry(_ summary: RateLimitResetCreditsSummary?, account: CodexAccount?,
                                    requestStartedAt: Date? = nil) {
-        resetCreditExpiry.update(summary, account: account?.email, requestStartedAt: requestStartedAt)
+        let email = account?.email?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !quotaAccountSuspended, let email, !email.isEmpty else {
+            invalidateResetCreditExpiry()
+            return
+        }
+        let scope = ThreadRecordScope.quotaAccount(email.lowercased(), workspace: codexAccount.scope)
+        resetCreditExpiry.update(summary, account: scope, requestStartedAt: requestStartedAt)
     }
 
     func invalidateResetCreditExpiry() {
@@ -389,8 +464,9 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
     }
 
     private func resetIsCurrent(_ target: ResetTarget, name: String, now: Date) -> Bool {
-        guard notificationSettings.isEnabled(.reset),
+        guard notificationSettings.isEnabled(.reset), !quotaAccountSuspended,
               let current = resetTargets[name], current.account == target.account,
+              current.revision == target.revision, currentAuthRevision() == target.revision,
               current.timestamp == target.timestamp, current.confirmedAt == target.confirmedAt,
               let deadline = target.confirmedAt,
               current.observedAt.timeIntervalSince1970 >= deadline,
@@ -427,9 +503,14 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
                     self.sendValidatedResets(authorized: false)
                     return
                 }
-                self.readResetAuthorization { [weak self] authorized in
+                let account = self.codexAccount
+                let targets = self.resetTargets
+                self.readAuthorization { [weak self] authorized in
                     DispatchQueue.main.async {
-                        self?.sendValidatedResets(authorized: authorized)
+                        guard let self else { return }
+                        // A newer snapshot has its own reconciliation queued.
+                        self.sendValidatedResets(authorized: authorized && account == self.codexAccount
+                                                 && targets == self.resetTargets)
                     }
                 }
             }
@@ -454,7 +535,7 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
                 content.userInfo = ["resetAt": deadline, "resetAccount": target.account,
                                     "resetLabel": target.label, "resetSound": target.sound]
                 group.enter()
-                addReset(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { [weak self] error in
+                addNotification(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { [weak self] error in
                     DispatchQueue.main.async {
                         if let self {
                             if let error {
@@ -483,6 +564,8 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
     }
 
     private func notificationSettingsDidChange() {
+        if !notificationSettings.isEnabled(.update) { updateAuthorizationGeneration += 1 }
+        if !notificationSettings.isEnabled(.quota) { pendingQuotaCheck = nil }
         autoCleanup.synchronize()
         resetCreditExpiry.settingsDidChange()
         // Cached quota must not become fresh evidence when a setting changes.
@@ -495,6 +578,9 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
     private func allows(_ request: UNNotificationRequest, for use: BannerUse) -> Bool {
         let info = request.content.userInfo
         if let provider = info["threadProvider"] as? String, provider != AIProvider.codex.rawValue { return true }
+        if codexAccount.isAPIKey, request.identifier.hasPrefix("quota-")
+            || Self.resetName(for: request.identifier) != nil
+            || request.identifier.hasPrefix(ResetCreditExpiryTarget.prefix) { return false }
         let workspace = info["codexWorkspace"] as? String
         let session = info["codexActivitySession"] as? String
         if workspace != nil || session != nil {
@@ -504,7 +590,7 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
                 return !loggedOutSinceLaunch && !retiredWorkspaces.contains(workspace)
             case .signedOut:
                 return false
-            case let .workspace(scope, generation, verified):
+            case let .workspace(scope, generation, verified, _):
                 if use == .interaction && !verified { return false }
                 if let workspace, workspace != scope { return false }
                 if use == .submission || workspace == nil || loggedOutSinceLaunch || retiredWorkspaces.contains(scope) {
@@ -520,8 +606,16 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
         return UUID(uuidString: id) == nil
     }
 
+    private func validateCodexLogin(for request: UNNotificationRequest) {
+        let info = request.content.userInfo
+        guard Thread.isMainThread, info["threadID"] is String,
+              info["threadProvider"] as? String == AIProvider.codex.rawValue else { return }
+        onValidateCodexLogin?()
+    }
+
     func isCurrentSession(_ request: UNNotificationRequest) -> Bool {
-        allows(request, for: .interaction)
+        validateCodexLogin(for: request)
+        return allows(request, for: .interaction)
     }
 
     private static func removeRequests(_ ids: [String]) {
@@ -566,9 +660,10 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
     }
 
     private func retry(_ request: UNNotificationRequest, attention: ThreadAttentionEvent?, attempt: Int) {
+        validateCodexLogin(for: request)
         guard allows(request, for: .submission) else { return }
         if request.content.userInfo["threadProvider"] as? String == AIProvider.codex.rawValue,
-           case .workspace(_, _, false) = codexAccount {
+           case .workspace(_, _, false, _) = codexAccount {
             suspendedRetries.append { [weak self] in self?.retry(request, attention: attention, attempt: attempt) }
             return
         }

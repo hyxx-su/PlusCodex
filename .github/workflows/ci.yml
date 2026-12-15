@@ -30,7 +30,7 @@ jobs:
           persist-credentials: false
       - name: Validate scripts and resources
         run: |
-          bash -n build.sh test.sh prepare-sparkle.sh package-dmg.sh package-release.sh
+          git ls-files -z -- '*.sh' | xargs -0 -n 1 bash -n --
           plutil -lint Info.plist Resources/ko.lproj/Localizable.strings Resources/en.lproj/Localizable.strings
           git diff --check
       - name: Verify test group coverage
@@ -62,7 +62,7 @@ jobs:
           - group: notifications
             tests: NotificationChecks NotificationAutoCleanupChecks ResetCreditExpiryChecks NotificationSoundChecks ThreadNotificationChecks PermissionOnboardingChecks UsageDisplayChecks
           - group: activity
-            tests: ActivityChecks ActivityIPCChecks CodexHistoryActivityChecks LiveMenuChecks GeminiActivityChecks CodexWakeChecks CodexWakeBridgeChecks CodexWakeAccountChecks
+            tests: ActivityChecks ActivityIPCChecks ActivityRecoveryChecks CodexHistoryActivityChecks LiveMenuChecks GeminiActivityChecks CodexResetScheduleChecks CodexWakeChecks CodexWakeBridgeChecks CodexWakeAccountChecks
           - group: settings
             tests: MenuBuilderChecks UpdateLoadingChecks UpdaterChecks ProviderChecks ClaudeFallbackChecks SettingsChecks SettingsTextEditingChecks SettingsDockChecks PresentationChecks MenuBarFormatChecks StatusWindowChecks CompactSettingsChecks PatchNotesChecks
     steps:

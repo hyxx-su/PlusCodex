@@ -4,7 +4,77 @@ import UserNotifications
 
 @main
 struct ActivityIPCChecks {
+    private static func checkDelayedReadAfterFastTurn() {
+        var receipts = ThreadActivityReadReceipts()
+        var completed = [String](), read = [String]()
+        let monitor = ThreadActivityMonitor { _, _ in }
+        monitor.onCompletion = {
+            completed.append($0.latestTurn!.id)
+            receipts.markCompleted($0)
+        }
+        monitor.onRead = {
+            read.append($0.latestTurn!.id)
+            receipts.acknowledgeExternally($0)
+        }
+        func snapshot(_ id: String, confirmed: Bool, unread: Bool = false) {
+            let now = Date().timeIntervalSince1970
+            let row = ThreadActivity(id: "fast", title: "", runtime: "idle",
+                latestTurn: ThreadTurnState(key: id, id: id, status: "completed", startedAtMs: now * 1000),
+                unread: unread, updatedAt: now)
+            monitor.testHookHistorySnapshot(.init(activities: [row], readIDs: confirmed ? ["fast"] : [], archivedIDs: []))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        for turn in ["first", "second"] {
+            snapshot(turn, confirmed: false)
+            precondition(receipts.visibleRows([]).first?.latestTurn?.id == turn)
+            if turn == "second" {
+                let lateRead = ThreadActivity(id: "fast", title: "", runtime: "idle",
+                    latestTurn: ThreadTurnState(key: "first", id: "first", status: "completed"),
+                    unread: false, updatedAt: Date().timeIntervalSince1970)
+                receipts.acknowledgeExternally(lateRead)
+                precondition(receipts.visibleRows([]).first?.latestTurn?.id == turn,
+                             "The prior receipt cannot consume a newer completion")
+            }
+            snapshot(turn, confirmed: true)
+            snapshot(turn, confirmed: false)
+            snapshot(turn, confirmed: false, unread: true)
+            snapshot(turn, confirmed: true)
+            precondition(receipts.visibleRows([]).isEmpty, "A late affirmative read must clear the pinned completion")
+        }
+        precondition(completed == ["first", "second"] && read == completed, "Exactly one read per fast turn")
+
+        snapshot("third", confirmed: false)
+        let newer = ThreadActivity(id: "fast", title: "", runtime: "idle",
+            latestTurn: ThreadTurnState(key: "fourth", id: "fourth", status: "interrupted",
+                startedAtMs: Date().timeIntervalSince1970 * 1000 + 1000),
+            unread: false, updatedAt: Date().timeIntervalSince1970 + 1)
+        receipts.acknowledgeExternally(newer)
+        precondition(receipts.visibleRows([]).isEmpty, "Reading a proven later turn supersedes an older pinned row")
+
+        snapshot("fifth", confirmed: false)
+        let running = ThreadActivity(id: "fast", title: "", runtime: "active",
+            latestTurn: ThreadTurnState(key: "sixth", id: "sixth", status: "inProgress"),
+            unread: false, updatedAt: Date().timeIntervalSince1970 + 2)
+        let advanced = CodexHistoryActivity.Snapshot(activities: [running], readIDs: [], archivedIDs: [],
+                                                    previousReadTurnIDs: ["fast": "fifth"])
+        monitor.testHookHistorySnapshot(advanced)
+        monitor.testHookHistorySnapshot(advanced)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+        precondition(read.filter { $0 == "fifth" }.count == 1, "An exact receipt can arrive as the next turn starts")
+
+        var withdrawn: [String] = []
+        monitor.onArchive = { withdrawn.append($0) }
+        var resumed = newer
+        resumed.latestTurn?.status = "completed"
+        monitor.testHookHistorySnapshot(.init(activities: [resumed], readIDs: [], archivedIDs: [], resumedIDs: ["fast"]))
+        monitor.testHookHistorySnapshot(.init(activities: [], readIDs: [], archivedIDs: []))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+        precondition(withdrawn == ["fast"], "Drop a resumed title when the next user turn cannot be verified")
+        print("PASS: a delayed read clears each fast completion once")
+    }
+
     static func main() throws {
+        checkDelayedReadAfterFastTurn()
         let requestValue: [String: Any] = [
             "id": 42, "method": "tool/requestUserInput", "completed": false,
             "params": ["appContext": ["large": "ignored"], "prompt": "ignored",
@@ -26,6 +96,7 @@ struct ActivityIPCChecks {
         let parsed = try ActivityIPCDecoder.decode(JSONSerialization.data(withJSONObject: original))
         try checkMonitorVersions(original)
         try checkTurnTransitions()
+        try checkAPIKeySession()
         checkHistoryTurnBatch()
         let params = parsed["params"] as! [String: Any]
         let change = params["change"] as! [String: Any]
@@ -247,6 +318,91 @@ struct ActivityIPCChecks {
         try snapshot(1, "B", "active", "inProgress", unread: false, requests: [approval], owner: "reconnected")
         precondition(requests == [firstID, nextID], "Replaying a previously notified turn must remain silent")
         print("PASS: split turn/read frames, menu and notification receipts, per-turn request IDs and reconnect dedupe")
+    }
+
+    private static func checkAPIKeySession() throws {
+        let suite = "PlusCodex.ActivityIPCChecks.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var now = Date(timeIntervalSince1970: 1_700_000_000)
+        let startMs = now.timeIntervalSince1970 * 1000
+        var published = [String](), approvals = [String](), completions = [String]()
+        let monitor = ThreadActivityMonitor(defaults: defaults, eventClock: { now }) { rows, _ in
+            published.append(contentsOf: rows.map { $0.latestTurn!.id })
+        }
+        monitor.onAttention = { event in
+            precondition(event.kind == .approval && event.requestIdentity != nil)
+            approvals.append(event.activity.latestTurn!.id)
+        }
+        monitor.onCompletion = { completions.append($0.latestTurn!.id) }
+        monitor.selectAccount("local-api-session", principal: .apiKey)
+        monitor.testHookDisconnected()
+        now = now.addingTimeInterval(10)
+
+        let id = UUID().uuidString
+        let approval: [String: Any] = ["id": 1, "method": "item/commandExecution/requestApproval"]
+        var revision = 0
+        func sendTurn(_ turnID: String, startedAtMs: Double?, visible: Bool = true) throws {
+            for completed in [false, true] {
+                revision += 1
+                var turn: [String: Any] = ["turnId": turnID, "status": completed ? "completed" : "inProgress"]
+                if let startedAtMs { turn["turnStartedAtMs"] = startedAtMs }
+                let state: [String: Any] = [
+                    "threadRuntimeStatus": ["type": completed ? "idle" : "active"],
+                    "title": "Private title", "updatedAt": now.timeIntervalSince1970, "hasUnreadTurn": completed,
+                    "requests": completed ? [] : [approval],
+                    "turnHistory": ["history": ["entitiesByKey": ["k": turn]]]
+                ]
+                let change: [String: Any] = ["type": "snapshot", "revision": revision, "conversationState": state]
+                let frame: [String: Any] = ["type": "broadcast", "method": "thread-stream-state-changed",
+                    "version": 13, "sourceClientId": "owner",
+                    "params": ["hostId": "local", "conversationId": id, "change": change] as [String: Any]]
+                let decoded = try ActivityIPCDecoder.decode(JSONSerialization.data(withJSONObject: frame))
+                let row = try monitor.testHookReceive(decoded, following: id)
+                if visible {
+                    precondition(row?.latestTurn?.id == turnID && row?.isVisible == true)
+                    precondition(row?.isRunning == !completed && row?.isWaitingForApproval == !completed)
+                    if turnID == "chatgpt" {
+                        precondition(row?.title == "Private title" && row?.apiKeyScope == nil)
+                    } else {
+                        precondition(row?.title == L10n.text("Codex 채팅") && row?.apiKeyScope != nil)
+                        var other = row!
+                        other.apiKeyScope = "unrelated"
+                        let prefs = ThreadNotificationPreferences(defaults: defaults)
+                        prefs.setEnabled(false, for: row!)
+                        precondition(!prefs.enabled(row!) && prefs.enabled(other))
+                        other.apiKeyScope = nil
+                        precondition(prefs.enabled(other))
+                    }
+                } else {
+                    precondition(row == nil, "A recent update must not expose an unverified API key turn")
+                }
+            }
+        }
+
+        try sendTurn("previous", startedAtMs: startMs - 1, visible: false)
+        try sendTurn("undated", startedAtMs: nil, visible: false)
+        try sendTurn("future", startedAtMs: startMs + 60_000, visible: false)
+        try sendTurn("current", startedAtMs: startMs)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        precondition(Set(published) == ["current"] && approvals == ["current"] && completions == ["current"],
+                     "Only the current API key turn may publish and notify once")
+
+        // Switch before the main run loop delivers the queued API key rows and events.
+        published.removeAll()
+        try sendTurn("queued", startedAtMs: startMs + 1000)
+        monitor.onValidateCodexLogin = { [weak monitor] in
+            monitor?.onValidateCodexLogin = nil
+            monitor?.selectAccount("chat@example.invalid", principal: .chatGPT(userID: "user", accountID: "workspace"))
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        precondition(published.isEmpty && approvals == ["current"] && completions == approvals)
+        monitor.testHookDisconnected()
+        try sendTurn("chatgpt", startedAtMs: now.timeIntervalSince1970 * 1000)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        precondition(Set(published) == ["chatgpt"] && approvals == ["current", "chatgpt"] && completions == approvals,
+                     "Queued API key callbacks must not reach the next login or suppress its events")
+        print("PASS: API key session boundary, approval and completion events, and login switch isolation")
     }
 
     private static func checkHistoryTurnBatch() {

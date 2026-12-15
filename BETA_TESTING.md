@@ -1,8 +1,8 @@
 # PlusCodex 다중 AI 베타
 
 macOS 14 이상 · Apple Silicon(M1 이상)용입니다. Intel Mac은 지원하지 않습니다.
-이 ZIP은 정식 릴리즈가 아니며 자동 업데이트는 꺼져 있습니다.
-Developer ID 서명/공증이 없는 테스트 빌드이므로 macOS에서 실행을 차단할 수 있습니다.
+이 ZIP은 별도 테스트용입니다. 앱 내 자동·수동 업데이트가 모두 꺼져 있습니다.
+임시 서명(ad-hoc)을 사용하고 Apple 공증을 받지 않아 macOS에서 실행을 차단할 수 있습니다.
 신뢰할 수 있는 배포자에게 받은 파일인지 먼저 확인하세요.
 
 ## 설치
@@ -14,7 +14,7 @@ Developer ID 서명/공증이 없는 테스트 빌드이므로 macOS에서 실�
 
 ## 확인할 항목
 
-- beta.3: 이전 앱을 완전히 종료하고 실행하세요. 5분 이상 둔 상태에서 키체인 승인창이 반복되지 않는지 확인합니다.
+- 이전 앱을 완전히 종료하고 실행하세요. 5분 이상 둔 상태에서 키체인 승인창이 반복되지 않는지 확인합니다.
 - 키체인을 대화상자 없이 읽지 못하면 CLI로 대체 조회합니다. Claude 조회 실패도 5분 간격으로 재시도합니다.
 - 로그인 자동 실행은 첫 실행 시 기본 등록하고 이후 OFF 선택은 유지합니다. macOS 추가 승인이 필요한 경우 시스템 설정에서 허용하세요.
 - 설정의 AI·자동 실행 토글과 알림 설정 버튼을 확인합니다.
@@ -60,3 +60,12 @@ Developer ID 서명/공증이 없는 테스트 빌드이므로 macOS에서 실�
 인증 파일, 토큰, 키체인 내용은 보내지 마세요.
 
 정식 버전으로 돌아가려면 베타 앱을 종료하고 보관한 정식 앱으로 교체하세요.
+
+## 테스트용 ZIP 만들기
+
+`bash package-beta.sh`는 `Info.plist`의 버전(`CFBundleShortVersionString`)과 빌드 번호(`CFBundleVersion`)를
+그대로 사용합니다. 기본 경로는 `~/Downloads/PlusCodex-Beta-<버전>-<빌드 번호>-arm64.zip`입니다.
+`bash package-beta.sh /absolute/path/new-beta.zip`으로 다른 경로를 지정할 수 있습니다. 기존 파일은 덮어쓰지 않습니다.
+
+스크립트는 테스트용 복사본에만 `PlusCodexBeta=true`를 추가하고 임시 서명한 뒤 이 안내서와 함께 압축합니다.
+GitHub Release와 Sparkle에 올릴 파일은 `package-release.sh`로 만드세요.

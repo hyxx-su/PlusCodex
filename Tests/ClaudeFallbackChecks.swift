@@ -46,18 +46,40 @@ import Darwin
             precondition(cliCalls == 0)
         }
         let fallback = try ExternalUsageClient.recoveringClaude(oauth: { throw UsageFailure.credentialsUnavailable }, cli: { quota })
-        precondition(fallback.quota.windows.count == 3)
+        precondition(fallback.snapshot.quota.windows.count == 3 && fallback.throttledUntil == nil)
         cliCalls = 0
         let desktopFallback = try ExternalUsageClient.recoveringClaude(
             oauth: { throw UsageFailure.credentialsUnavailable },
             cli: { cliCalls += 1; throw UsageFailure.credentialsUnavailable },
             desktop: { snapshot })
-        precondition(desktopFallback.quota.windows.count == 3 && cliCalls == 0)
+        precondition(desktopFallback.snapshot.quota.windows.count == 3 && cliCalls == 0)
         let scopeFallback = try ExternalUsageClient.recoveringClaude(
             oauth: { throw UsageFailure.missingScope },
             cli: { preconditionFailure("A missing OAuth scope must not invoke the CLI") },
             desktop: { snapshot })
-        precondition(scopeFallback.quota.windows.count == 3)
+        precondition(scopeFallback.snapshot.quota.windows.count == 3)
+
+        let retry = Date().addingTimeInterval(900)
+        func limitedRetry(cli: () throws -> Quota) throws -> ExternalUsageClient.FetchResult {
+            var calls = 0
+            defer { precondition(calls == 2) }
+            return try ExternalUsageClient.recoveringClaude(oauth: {
+                calls += 1
+                throw calls == 1 ? UsageFailure.authentication : UsageFailure.throttled(retry)
+            }, cli: cli)
+        }
+        let limited = try limitedRetry { quota }
+        precondition(limited.snapshot.quota.windows.map(\.remaining) == [74, 20, 10])
+        precondition(limited.snapshot.account == nil && limited.throttledUntil == retry,
+                     "A successful CLI fallback must retain the second OAuth deadline")
+        for cli in [{ () throws -> Quota in throw UsageFailure.server }, { Quota(primary: nil, secondary: nil) }] {
+            do {
+                _ = try limitedRetry(cli: cli)
+                preconditionFailure("Without usable CLI data, the second OAuth throttle must propagate")
+            } catch UsageFailure.throttled(let date) {
+                precondition(date == retry)
+            }
+        }
 
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         func history(_ timestamp: Double, _ usage: [String: Double], org: String? = "current") -> Data {

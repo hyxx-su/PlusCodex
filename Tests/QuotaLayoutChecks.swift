@@ -5,7 +5,7 @@ import AppKit
         _ = NSApplication.shared
         let weekly = QuotaWindow(usedPercent: 30, windowDurationMins: 10080, resetsAt: nil)
         let short = QuotaWindow(usedPercent: 40, windowDurationMins: 300, resetsAt: nil)
-        for plan in ["free", "plus", "pro", "pro_5x", "pro_20x"] {
+        for plan in ["free", "plus", "pro", "pro_5x", "pro_20x", "prolite", "promax", "Pro 500"] {
             let account = CodexAccount(email: "test@example.com", planType: plan)
             let quota = Quota(primary: nil, secondary: weekly)
             let view = QuotaMenuView(quota: quota, account: account, updatedAt: nil, failure: nil)
@@ -14,7 +14,7 @@ import AppKit
             precondition(quota.windows.map(\.label) == ["주간"])
             precondition(!(view.accessibilityLabel() ?? "").contains("5시간"))
             view.update(quota: Quota(primary: short, secondary: weekly), account: account, updatedAt: nil, failure: nil)
-            let count = plan.hasPrefix("pro") ? 1 : 2
+            let count = plan == "free" || plan == "plus" ? 2 : 1
             precondition(view.bounds.height == 58 + CGFloat(count) * 92)
             let lastCardBottom = CGFloat(62 + (count - 1) * 92 + 84)
             precondition(view.bounds.height - lastCardBottom == 4,
@@ -88,6 +88,7 @@ import AppKit
                              "\(language.rawValue) \(label) must fit on one line without truncation")
             }
         }
+        checkAPIKeyMenu()
         if CommandLine.arguments.contains("--render-card-localizations") {
             let countdownQuota = Quota(
                 primary: QuotaWindow(usedPercent: 40, windowDurationMins: 300,
@@ -97,6 +98,56 @@ import AppKit
             try renderCardLocalizations(quota: countdownQuota)
         }
         print("PASS: missing windows, real limits on all plans, dynamic height, single-line localized status")
+    }
+
+    private static func checkAPIKeyMenu() {
+        let defaults = UserDefaults.standard
+        let arguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        defer { defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain) }
+        for language in AppLanguage.allCases {
+            var localizedArguments = arguments
+            localizedArguments["appLanguage"] = language.rawValue
+            defaults.setVolatileDomain(localizedArguments, forName: UserDefaults.argumentDomain)
+
+            var opened: [URL] = []
+            let view = CodexAPIKeyMenuView { opened.append($0) }
+            let host = NSView(frame: view.bounds)
+            host.addSubview(view)
+            let link = view.subviews.compactMap { $0 as? NSButton }.first!
+            precondition(link.accessibilityLabel() == L10n.text("API 사용량 보기"))
+            precondition(link.accessibilityRole() == .link && link.isEnabled)
+            precondition(link.attributedTitle.size().width + (link.image?.size.width ?? 0) <= link.bounds.width)
+            let prefix = "Codex, " + L10n.text("API 키") + ", "
+            precondition(view.accessibilityLabel() == prefix + L10n.text("작업 확인 중"))
+            let cases: [(Int?, Bool, String)] = [
+                (0, false, L10n.text("작업 대기 중")),
+                (2, false, L10n.text("작업 %d개 진행 중", 2)),
+                (2, true, L10n.text("작업 감지 미지원")),
+                (nil, true, L10n.text("작업 감지 미지원")),
+                (Int(Int32.max), false, L10n.text("작업 %d개 진행 중", Int(Int32.max))),
+                (nil, false, L10n.text("작업 확인 중"))
+            ]
+            for (count, incompatible, label) in cases {
+                view.update(runningCount: count, incompatible: incompatible)
+                precondition(view.accessibilityLabel() == prefix + label)
+                precondition(view.bounds.width == QuotaMenuView.panelWidth && view.bounds.contains(link.frame))
+                let size = (label as NSString).size(withAttributes: [
+                    .font: NSFont.systemFont(ofSize: 11, weight: .semibold)
+                ])
+                precondition(16 + size.width <= link.frame.minX || 46.5 + size.height / 2 <= link.frame.minY,
+                             "The full task status must stay clear of the clickable link")
+            }
+            let center = NSPoint(x: link.bounds.midX, y: link.bounds.midY)
+            precondition(view.hitTest(link.convert(center, to: host)) === link)
+            view.removeFromSuperview()
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            let item = NSMenuItem()
+            item.view = view
+            menu.addItem(item)
+            link.performClick(nil)
+            precondition(opened.map(\.absoluteString) == ["https://platform.openai.com/analytics/usage"])
+        }
     }
 
     private static func renderCardLocalizations(quota: Quota) throws {
