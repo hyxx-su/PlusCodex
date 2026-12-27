@@ -14,7 +14,7 @@ DMG를 열고 PlusCodex.app을 함께 표시되는 Applications(응용 프로그
 처음 실행하면 로그인 시 자동 실행을 기본으로 등록합니다. 이후 설정에서 끈 선택은 유지합니다. macOS에서 추가 승인이 필요하면 시스템 설정 → 일반 → 로그인 항목에서 허용하세요.
 기존 PlusCodex 또는 CodexQuota가 실행 중이라면 먼저 종료하세요.
 
-v1.2.8은 Apple Development 인증서로 서명했으며 Developer ID 서명과 Apple 공증은 적용되지 않았습니다. 다른 Mac에서 macOS가 실행을 차단할 수 있습니다. 출처를 확인할 수 있는 경우에만 macOS가 제공하는 개별 앱 실행 승인 절차를 사용하세요. 보안 기능을 전체 해제하지 마세요.
+v1.2.9는 Apple Development 인증서로 서명했으며 Developer ID 서명과 Apple 공증은 적용되지 않았습니다. 다른 Mac에서 macOS가 실행을 차단할 수 있습니다. 출처를 확인할 수 있는 경우에만 macOS가 제공하는 개별 앱 실행 승인 절차를 사용하세요. 보안 기능을 전체 해제하지 마세요.
 
 ## 사용 및 제한
 

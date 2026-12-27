@@ -136,6 +136,8 @@ struct ThreadActivity: Equatable {
     }
 
     static func isApprovalWaitingRuntime(_ runtime: String) -> Bool {
+        // These common states still allow separate approval flags and requests.
+        if runtime == "idle" || runtime == "active" { return false }
         let normalized = normalizedRuntime(runtime)
         return normalized == "waitingonapproval"
             || normalized == "waitingforapproval"

@@ -1,3 +1,39 @@
+# PlusCodex v1.2.9
+
+Codex 자동 깨우기가 Plus와 Pro 요금제에 맞춰 동작하고, 예정보다 일찍 초기화된 한도도 확인합니다.
+
+PlusCodex의 **v1.0.0~v1.9.9는 베타 버전**입니다. 기존 앱에서 업데이트할 수 있도록 GitHub Latest로 제공합니다.
+
+## 주요 변경사항
+
+- 자동 깨우기를 켜면 Plus는 5시간 한도, Pro는 주간 한도가 초기화될 때 Codex를 깨웁니다. 예정보다 일찍 초기화된 경우에도 사용량을 두 번 확인합니다.
+- 이전 사용량이 잠시 다시 표시되거나 깨우기 준비 중 직접 작업을 시작한 경우, 불필요한 깨우기 메시지를 줄였습니다.
+- 여러 작업의 상태를 확인하고 메뉴에 표시할 때 반복 계산을 줄였습니다.
+- 메뉴 하단의 설정과 종료 버튼을 간결하게 바꿨습니다. 마우스를 올려도 배경색이 바뀌지 않으며 기존 단축키는 그대로 사용할 수 있습니다.
+
+## 설치 및 업데이트
+
+- 기존 사용자는 메뉴 막대 아이콘을 우클릭한 뒤 ‘업데이트 확인…’을 선택하세요. 자동 확인 안내에서도 ‘업데이트 설치’를 선택할 수 있습니다.
+- 수동 설치는 [PlusCodex-1.2.9.dmg](https://github.com/hyxx-su/PlusCodex/releases/download/v1.2.9/PlusCodex-1.2.9.dmg)를 이용하세요.
+- Apple Silicon Mac과 macOS 14 이상을 지원합니다.
+
+## 알려진 제한 사항
+
+- 자동 깨우기는 설정에서 켜야 하며 Codex 사용량을 소모합니다. API 키 모드에서는 동작하지 않습니다.
+- 네트워크 상태나 사용량 정보에 따라 초기화 확인이 늦어질 수 있습니다.
+- 이 배포본은 Apple Development 서명을 사용합니다. Developer ID 서명과 Apple 공증은 적용되지 않았습니다.
+
+## English
+
+- With automatic wake-up enabled, PlusCodex uses the five-hour limit for Plus and the weekly limit for Pro. It checks usage twice to confirm an early reset.
+- PlusCodex avoids unnecessary wake-up messages when an older reading reappears or you start working while a wake-up is being prepared.
+- Tracking and displaying multiple tasks now requires fewer repeated calculations.
+- Settings and Quit have a more compact layout. Hovering keeps the background unchanged, and both keyboard shortcuts still work.
+- Automatic wake-up uses Codex quota and is unavailable in API key mode. Delayed usage reports can delay confirmation.
+- Choose Check for Updates… from the menu bar icon’s context menu. Requires Apple Silicon and macOS 14 or later. Apple Development signed, without Developer ID signing or Apple notarization.
+
+---
+
 # PlusCodex v1.2.8
 
 OpenAI API 키로 로그인한 Codex에서도 작업 상태와 완료·승인 알림을 확인할 수 있습니다.

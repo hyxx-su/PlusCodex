@@ -1,5 +1,10 @@
 import AppKit
 
+private final class MenuActionWindow: NSWindow {
+    var pointer = NSPoint(x: -1, y: -1)
+    override var mouseLocationOutsideOfEventStream: NSPoint { pointer }
+}
+
 /// Standalone check of the intro menu construction: builds the menu twice from
 /// StatusMenuBuilder (intro active vs expired) and asserts exact titles and
 /// visibility. No app binary, no logs — deterministic, direct calls only.
@@ -19,9 +24,83 @@ struct MenuBuilderChecks {
         StatusMenuBuilder.apply(intro: false, activity: intro.activity, separator: intro.separator,
                                 quit: intro.quit)
         assertVisible(intro, duringIntro: false)
+        assertDashboardActions()
         assertContextMenus()
         print("PASS: intro menu shows only the logo panel; dashboard restores all rows")
         print("PASS: context menus place the update check below settings and route actions independently in Korean and English")
+    }
+
+    static func assertDashboardActions() {
+        let delegate = AppDelegate()
+        delegate.testHookRenderForMenu()
+        let menu = delegate.testHookMenu!
+        let rows = menu.items.filter { $0.action != nil }
+        precondition(rows.map(\.action) == [NSSelectorFromString("openSettings"), NSSelectorFromString("quitApp")])
+        precondition(rows.allSatisfy { $0.target === delegate })
+        for (index, item) in rows.enumerated() {
+            let target = MenuTarget()
+            guard let button = item.view as? StatusMenuActionButton else { preconditionFailure("Expected custom action") }
+            precondition(button.image != nil && button.frame.width == QuotaMenuView.panelWidth)
+            precondition(button.frame.height == 28, "Settings and Quit should each occupy one compact menu row")
+            precondition(button.accessibilityLabel() == item.title && button.toolTip == nil)
+            item.target = target
+            item.action = index == 0 ? #selector(MenuTarget.settings) : #selector(MenuTarget.quit)
+            item.isHidden = true
+            button.performClick(nil)
+            item.isHidden = false
+            item.isEnabled = false
+            button.performClick(nil)
+            item.isEnabled = true
+            precondition(target.settingsOpens == 0 && target.quits == 0, "Hidden or disabled actions must not run")
+            button.performClick(nil)
+            let key = index == 0 ? "," : "q"
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0, context: nil,
+                characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: index == 0 ? 43 : 12)!
+            precondition(menu.performKeyEquivalent(with: event))
+            precondition((target.settingsOpens, target.quits) == (index == 0 ? (2, 0) : (0, 2)),
+                         "A click and a shortcut must each dispatch the original action once")
+            let host = MenuActionWindow(contentRect: button.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+            host.contentView = button
+            precondition(host.makeFirstResponder(button) && host.firstResponder === button,
+                         "A custom menu button must still accept keyboard focus")
+            precondition(button.focusRingType == .none,
+                         "Focused Settings and Quit rows must only show the custom menu highlight")
+            func mouse(_ type: NSEvent.EventType, y: CGFloat) -> NSEvent {
+                NSEvent.mouseEvent(with: type, location: NSPoint(x: 40, y: y), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: host.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+            }
+            func rowImage() -> Data {
+                let bitmap = button.bitmapImageRepForCachingDisplay(in: button.bounds)!
+                button.cacheDisplay(in: button.bounds, to: bitmap)
+                return bitmap.representation(using: .png, properties: [:])!
+            }
+            let originalCursor = NSCursor.current
+            defer { originalCursor.set() }
+            let idle = rowImage()
+            host.pointer = NSPoint(x: button.bounds.midX, y: button.bounds.midY)
+            NSCursor.arrow.set()
+            delegate.menu(menu, willHighlight: item)
+            precondition(rowImage() == idle, "Hover must leave both menu action rows visually unchanged")
+            precondition(NSCursor.current == .pointingHand, "Enabled menu actions need a pointing hand")
+            button.mouseDown(with: mouse(.leftMouseDown, y: button.bounds.maxY - 1))
+            precondition(button.isHighlighted)
+            precondition(rowImage() != idle, "Click feedback must remain visible while pressed")
+            button.mouseUp(with: mouse(.leftMouseUp, y: -5))
+            precondition(!button.isHighlighted && target.settingsOpens + target.quits == 2)
+            button.mouseDown(with: mouse(.leftMouseDown, y: 1))
+            precondition(button.isHighlighted)
+            button.mouseUp(with: mouse(.leftMouseUp, y: button.bounds.maxY + 1))
+            precondition(!button.isHighlighted && target.settingsOpens + target.quits == 2,
+                         "Releasing over the neighboring row must cancel the original press")
+            button.mouseDragged(with: mouse(.leftMouseDragged, y: button.bounds.midY))
+            button.mouseUp(with: mouse(.leftMouseUp, y: button.bounds.midY))
+            button.mouseUp(with: mouse(.leftMouseUp, y: button.bounds.midY))
+            precondition((target.settingsOpens, target.quits) == (index == 0 ? (3, 0) : (0, 3)),
+                         "Dragging into a button and releasing inside must dispatch exactly once")
+        }
+        print("PASS: custom status buttons keep independent clicks, shortcuts and hidden-state guards")
     }
 
     static func assertContextMenus() {
@@ -134,6 +213,7 @@ struct MenuBuilderChecks {
         precondition(menu.items.count == 5 && menu.items[1].isSeparatorItem,
                      "Separate provider hiding from quitting the whole app")
         let disable = menu.items[0], settings = menu.items[2], update = menu.items[3], quit = menu.items[4]
+        precondition(settings.view == nil && quit.view == nil, "Right-click actions keep native context menu behavior")
         precondition(settings.title == (L10n.language == .korean ? "설정…" : "Settings…"))
         if settings.responds(to: NSSelectorFromString("setPreferredImageVisibility:")) {
             precondition((settings.value(forKey: "preferredImageVisibility") as? NSNumber)?.intValue == 2,

@@ -44,7 +44,7 @@ struct Quota: Decodable {
     func effectiveQuota(account: CodexAccount?) -> Quota {
         let plan = resolvedPlan(fallback: account?.planType)?.lowercased()
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard CodexAccount.proDisplayName(plan) != nil || plan.hasPrefix("pro_") || plan.hasPrefix("pro-") else {
+        guard CodexAccount.isProPlan(plan) else {
             return self
         }
         // Apply the same Plus-to-Pro transition policy to every known alias.
@@ -106,6 +106,10 @@ struct CodexAccount: Decodable {
             return "—"
         }
         return Self.proDisplayName(plan) ?? plan.capitalized
+    }
+
+    static func isProPlan(_ plan: String) -> Bool {
+        proDisplayName(plan) != nil || plan.hasPrefix("pro_") || plan.hasPrefix("pro-")
     }
 
     fileprivate static func proDisplayName(_ plan: String) -> String? {

@@ -45,7 +45,7 @@ struct CodexWakeAccount: Equatable {
 /// Persists only user choices and the minimum scheduling state needed to avoid
 /// resending a wake message after relaunch or a sleep/wake cycle.
 final class CodexWakeSettings {
-    static let interval: TimeInterval = 5 * 60 * 60
+    static let interval = CodexWakePeriod.fiveHours.interval
 
     struct Observation: Codable {
         let fetchedAt: Date
@@ -84,6 +84,7 @@ final class CodexWakeSettings {
         static let scheduledResetAt = "codexWake.scheduledResetAt"
         static let account = "codexWake.account"
         static let completedResetAt = "codexWake.completedResetAt"
+        static let lastWokenWindowEnd = "codexWake.lastWokenWindowEnd"
     }
 
     private let defaults: UserDefaults
@@ -99,12 +100,13 @@ final class CodexWakeSettings {
         Key.nextAttemptAt, Key.scheduledResetAt, "codexWake.lastFailure", "codexWake.observation.v1"]
 
     func recordResult(account: String?, completedAt: Date?, cycle: Date,
-                      failure: String?, retryAt: Date?) {
+                      failure: String?, retryAt: Date?, windowEnd: Date? = nil) {
         guard let account else { return }
         defaults.set(failure, forKey: scoped("codexWake.lastFailure", account: account))
         if let completedAt {
             defaults.set(completedAt, forKey: scoped(Key.lastAttemptAt, account: account))
             defaults.set(cycle, forKey: scoped(Key.completedResetAt, account: account))
+            defaults.set(windowEnd, forKey: scoped(Key.lastWokenWindowEnd, account: account))
             for key in [Key.nextAttemptAt, Key.scheduledResetAt, "codexWake.observation.v1"] {
                 defaults.removeObject(forKey: scoped(key, account: account))
             }
@@ -152,6 +154,7 @@ final class CodexWakeSettings {
     var threadID: String? { defaults.string(forKey: Key.threadID) }
     var lastAttemptAt: Date? { defaults.object(forKey: scoped(Key.lastAttemptAt)) as? Date }
     var completedResetAt: Date? { defaults.object(forKey: scoped(Key.completedResetAt)) as? Date }
+    var lastWokenWindowEnd: Date? { defaults.object(forKey: scoped(Key.lastWokenWindowEnd)) as? Date }
     var accountIdentity: String? { defaults.string(forKey: Key.account) }
     var nextAttemptAt: Date? {
         get { defaults.object(forKey: scoped(Key.nextAttemptAt)) as? Date }
@@ -186,15 +189,25 @@ final class CodexWakeSettings {
         defaults.set(effort, forKey: Key.effort)
     }
 
-    func selectAccount(_ identity: String, workspace: String? = nil) {
-        let selected = ThreadRecordScope.quotaAccount(identity, workspace: workspace)
+    func selectAccount(_ identity: String, workspace: String? = nil, period: CodexWakePeriod = .fiveHours,
+                       windowAvailable: Bool = true) {
+        // Leave existing five-hour ledgers in place. A weekly wake must never
+        // inherit a pending five-hour deadline or a zero from that window.
+        let base = ThreadRecordScope.quotaAccount(identity, workspace: workspace)
+        let prefix = period == .weekly ? "weekly:" : ""
+        let selected = prefix + base
+        let other = period == .weekly ? base : "weekly:" + base
+        if !windowAvailable && accountIdentity == other { return }
+        // The last selected account may have been a different workspace.
+        if windowAvailable { clearPendingSchedule(account: other) }
         guard accountIdentity != selected else { return }
         let migrated = scoped("migrated", account: selected)
         if workspace != nil, !defaults.bool(forKey: migrated) {
             // Keep the older build's duplicate-send safeguards. A pending
             // deadline or a zero reading has no verified workspace owner.
-            for key in [Key.lastAttemptAt, Key.completedResetAt, Key.nextAttemptAt, "codexWake.hasObservedUsage"] {
-                if let value = defaults.object(forKey: scoped(key, account: identity)) {
+            for key in [Key.lastAttemptAt, Key.completedResetAt, Key.lastWokenWindowEnd,
+                        Key.nextAttemptAt, "codexWake.hasObservedUsage"] {
+                if let value = defaults.object(forKey: scoped(key, account: prefix + identity)) {
                     defaults.set(value, forKey: scoped(key, account: selected))
                 }
             }
@@ -203,10 +216,10 @@ final class CodexWakeSettings {
         defaults.set(selected, forKey: Key.account)
     }
 
-    /// Drop obsolete deadlines, not the shared chat or successful-send history.
-    func clearPendingSchedule() {
-        for key in [Key.nextAttemptAt, Key.scheduledResetAt, "codexWake.observation.v1", "codexWake.lastFailure"] {
-            let key = scoped(key)
+    /// A discarded forecast must not erase an uncertain dispatch or its backoff.
+    func clearPendingSchedule(account: String? = nil) {
+        for key in [Key.scheduledResetAt, "codexWake.observation.v1"] {
+            let key = scoped(key, account: account)
             if defaults.object(forKey: key) != nil { defaults.removeObject(forKey: key) }
         }
     }

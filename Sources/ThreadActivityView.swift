@@ -187,7 +187,7 @@ final class ThreadActivityButton: NSButton {
             || notificationButton.isEnabled != canToggleNotification
         let shimmerChanged = Self.shouldShimmer(previous) != Self.shouldShimmer(activity)
         let presentationChanged = previous.title != activity.title
-            || previous.statusLabel != activity.statusLabel
+            || previous.stateConfirmed != activity.stateConfirmed
             || previous.isRunning != activity.isRunning
             || shimmerChanged
         self.activity = activity
@@ -354,7 +354,8 @@ final class ThreadActivityView: NSView {
         }
         if preserveHeight {
             orderedIDs = orderedIDs.filter { incoming.contains($0) }
-            orderedIDs += activities.map(\.id).filter { !orderedIDs.contains($0) }
+            let retained = Set(orderedIDs)
+            orderedIDs += activities.lazy.map(\.id).filter { !retained.contains($0) }
         } else { orderedIDs = activities.map(\.id) }
         let orderChanged = orderedIDs != previousOrder
         for activity in activities {

@@ -6,6 +6,15 @@ struct ActivityChecks {
     static func main() throws {
         try checkSilentTurnRecovery()
         try checkConnectedWorkspaceResume()
+        for runtime in ["idle", "active"] {
+            var row = ThreadActivity(id: "normal", title: "Task", runtime: runtime, unread: false, updatedAt: 0)
+            precondition(!row.isWaitingForApproval && row.isRunning == (runtime == "active"))
+            for flag in ["waiting_on_approval", "WAITING-for-PERMISSION", "awaitingApproval"] {
+                row.activeFlags = [flag]
+                precondition(row.isWaitingForApproval && row.isRunning,
+                             "Standard runtime values must still respect approval flags")
+            }
+        }
         precondition(ThreadRecoveryPolicy.shouldRefreshReadState(runtime: "idle", unread: true,
             awaitingSnapshot: false, recoveryDue: false))
         precondition(!ThreadRecoveryPolicy.shouldRefreshReadState(runtime: "idle", unread: false,
@@ -186,6 +195,13 @@ struct ActivityChecks {
         populated.update(activities: overflowActivities, preserveHeight: true)
         precondition(scroll.documentVisibleRect.contains(lastRow.frame) && !scroll.hasVerticalScroller,
                      "Live refresh must preserve the scrolled position without restoring the indicator")
+        let remaining = Array(overflowActivities.dropFirst().reversed())
+        populated.update(activities: [activity] + remaining, preserveHeight: true)
+        let labels = scroll.documentView!.subviews.compactMap { $0 as? ThreadActivityButton }
+            .sorted { $0.frame.minY < $1.frame.minY }.compactMap { $0.accessibilityLabel() }
+        let expected = Array(overflowActivities.dropFirst()) + [activity]
+        precondition(labels.count == expected.count && zip(labels, expected).allSatisfy { $0.hasSuffix($1.title) },
+                     "Tracking must preserve surviving rows and append new tasks in arrival order")
         populated.update(activities: [activity], preserveHeight: true)
         precondition(scroll.contentView.bounds.origin == .zero,
                      "Shrinking the list must restore a valid scroll position")

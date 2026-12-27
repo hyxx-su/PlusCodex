@@ -112,12 +112,13 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
         let separator = NSMenuItem.separator()
         menu.addItem(separator)
         actions = [separator]
-        for (title, selector, shortcut) in [
-            (L10n.text("설정"), #selector(settingsClicked), ","),
-            (L10n.text("PlusCodex 종료"), #selector(quit), "q")
+        for (title, selector, shortcut, symbol) in [
+            (L10n.text("설정"), #selector(settingsClicked), ",", "gearshape"),
+            (L10n.text("PlusCodex 종료"), #selector(quit), "q", "power")
         ] {
             let row = NSMenuItem(title: title, action: selector, keyEquivalent: shortcut)
             row.target = self
+            row.view = StatusMenuActionButton(item: row, symbol: symbol)
             menu.addItem(row)
             actions.append(row)
         }
@@ -737,6 +738,7 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
         updateActivityView()
     }
     func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
+        StatusMenuActionButton.willHighlight(item, in: menu)
         (activityItem.view as? ThreadActivityView)?.refreshHover()
     }
     func dismissMenu() { menu.cancelTracking() }
