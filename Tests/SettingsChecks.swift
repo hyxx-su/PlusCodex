@@ -308,6 +308,7 @@ import UserNotifications
         let wake = CodexWakeSettings(defaults: defaults)
         wake.setEnabled(true)
         wake.setMessage("Saved message")
+        wake.selectAccount("first")
         wake.lastFailure = "Previous wake failure"
         let modelRequested = DispatchSemaphore(value: 0)
         var claude = ClaudeAvailability.State.availableOrUnknown
@@ -427,6 +428,15 @@ import UserNotifications
         }
         precondition(saved.isEqual(to: defaults.persistentDomain(forName: suite)!),
                      "Mode transitions and late events must leave persisted preferences untouched")
+        message.stringValue = "Unsaved edit"
+        wake.selectAccount("second", windowAvailable: false)
+        controller.synchronizeCodexControls()
+        precondition(wakeDescription.stringValue == L10n.text("사용량이 초기화될 때마다 Codex를 자동으로 깨웁니다.")
+                     && wakeDescription.accessibilityHelp() != "Previous wake failure")
+        wake.selectAccount("first")
+        controller.synchronizeCodexControls()
+        precondition(wakeDescription.accessibilityHelp() == "Previous wake failure"
+                     && message.stringValue == "Unsaved edit" && wake.message == "Saved message")
     }
 
     private static func verifyNotificationPermissionActivation() {

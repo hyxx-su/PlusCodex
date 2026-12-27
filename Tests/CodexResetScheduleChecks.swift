@@ -103,9 +103,15 @@ import Foundation
         wake.nextAttemptAt = due
         _ = restarted.prepareAttempt(quota: nil, offline: false, quotaFetchedAt: nil, now: base)
         precondition(wake.scheduledResetAt == due, "A failed lookup must preserve reservations")
-        _ = restarted.prepareAttempt(quota: proResult, offline: false, quotaFetchedAt: base, now: base)
+        wake.selectAccount(transitionAccount.email!, period: CodexWakePeriod(quota: proResult))
         precondition(wake.scheduledResetAt == nil && wake.nextAttemptAt == nil && wake.observation == nil)
+        precondition(restarted.prepareAttempt(quota: proResult, offline: false, quotaFetchedAt: base, now: base) == nil)
+        precondition(wake.scheduledResetAt == base.addingTimeInterval(86400) && wake.observation?.usedPercent == 10,
+                     "Upgrading must schedule the Pro week, never an old Plus deadline")
         precondition(wake.enabled && wake.threadID == "preserved-wake-thread")
+        wake.selectAccount(transitionAccount.email!)
+        precondition(wake.scheduledResetAt == nil && wake.observation == nil && wake.nextAttemptAt == due,
+                     "Returning to Plus must preserve its dispatch reservation but retire its old forecast")
         wake.selectAccount(other.email!)
         precondition(wake.scheduledResetAt == nil && wake.nextAttemptAt == nil && wake.lastAttemptAt == nil)
         // Preserve a legacy post-success fallback even if the server already

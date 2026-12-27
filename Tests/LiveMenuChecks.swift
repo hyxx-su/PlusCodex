@@ -286,6 +286,13 @@ private func checkProviderPanelReuse() {
         }
         func panel() -> QuotaMenuView { controller.testHookMenu.items[0].view as! QuotaMenuView }
         render(initial)
+        let actions = controller.testHookMenu.items.filter { $0.action != nil }
+        precondition(actions.map(\.keyEquivalent) == [",", "q"])
+        precondition(actions.allSatisfy { $0.view is StatusMenuActionButton && $0.target === controller })
+        var opened = 0
+        controller.onSettings = { opened += 1 }
+        (actions[0].view as! NSButton).performClick(nil)
+        precondition(opened == 1, "The provider's custom button must open settings exactly once")
         let original = panel()
         let started = ProcessInfo.processInfo.systemUptime
         var replacements = 0
@@ -307,8 +314,9 @@ private func checkProviderPanelReuse() {
         precondition(panel() !== original && panel().testHookDisplayedPercents == [25])
         settings.setShowRemaining(true, for: provider)
         render(initial, offline: true)
-        precondition(panel().offline)
+        precondition(panel().offline && actions.allSatisfy { $0.isHidden })
         render(initial)
+        precondition(actions.allSatisfy { !$0.isHidden && $0.view is StatusMenuActionButton })
         precondition(!panel().offline && panel().testHookDisplayedPercents == [75])
         render(initial, checking: true)
         precondition(panel().checkingForUpdates)

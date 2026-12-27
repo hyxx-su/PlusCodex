@@ -1513,7 +1513,7 @@ final class AISettingsWindow: NSWindowController, NSWindowDelegate, NSTextFieldD
         if enabled { menuBarFormatView?.updateQuota(nil, provider: .codex) }
     }
 
-    private func synchronizeCodexControls() {
+    func synchronizeCodexControls() {
         let unavailable = L10n.text("API 키 모드에서는 사용할 수 없습니다.")
         wakeToggle.isEnabled = !codexAPIKeyMode
         wakeToggle.state = !codexAPIKeyMode && wakeSettings.enabled ? .on : .off

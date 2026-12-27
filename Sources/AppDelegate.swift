@@ -474,9 +474,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             _ = resetSchedule.update(snapshot.quota, account: snapshot.account, now: refreshedAt)
             // Only a verified read can change the wake schedule. The menu may
             // still be showing display-only usage while account metadata is missing.
-            wakeSettings.selectAccount(identity, workspace: recordScope)
+            var wakeQuota = snapshot.quota.effectiveQuota(account: snapshot.account)
+            wakeQuota.planType = wakeQuota.resolvedPlan(fallback: snapshot.account?.planType)
+            let period = CodexWakePeriod(quota: wakeQuota)
+            // Switch the verified account even when its usage window is missing.
+            // A missing window cannot authorize a send or clear another period.
+            let previousWakeAccount = wakeSettings.accountIdentity
+            wakeSettings.selectAccount(identity, workspace: recordScope, period: period,
+                                       windowAvailable: period.window(in: wakeQuota) != nil)
+            if previousWakeAccount != wakeSettings.accountIdentity, settingsWindow.window?.isVisible == true {
+                settingsWindow.synchronizeCodexControls()
+            }
             wakeScheduler.apiKeyMode = false
-            wakeScheduler.tick(quota: snapshot.quota, offline: offline, quotaFetchedAt: requestStartedAt, now: refreshedAt)
+            wakeScheduler.tick(quota: wakeQuota, offline: offline, quotaFetchedAt: requestStartedAt, now: refreshedAt)
         case .failure(let error):
             if account?.isAPIKey == true, (error as? QuotaError)?.isMissingExecutable != true {
                 // A transient failure while rechecking the login is not a
@@ -548,7 +558,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             updateActivityView()
             return
         }
-        // Measure AppKit's native row heights before hiding them; the status panel
+        // Measure the menu row heights before hiding them; the status panel
         // then occupies exactly the same menu content area, including action rows.
         let intro = false
         let oldPanel = dashboardItem?.view
@@ -591,8 +601,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                            target: self, quitAction: #selector(quitApp))
         builtItems = built
         let settings = NSMenuItem(title: L10n.text("설정"), action: #selector(openSettings), keyEquivalent: ",")
-        settings.image = nil
         settings.target = self
+        settings.view = StatusMenuActionButton(item: settings, symbol: "gearshape")
         built.menu.insertItem(settings, at: built.menu.index(of: built.quit))
         settingsItem = settings
         dashboardItem = built.dashboard
@@ -742,6 +752,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
+        StatusMenuActionButton.willHighlight(item, in: menu)
         (activityItem?.view as? ThreadActivityView)?.refreshHover()
     }
 
