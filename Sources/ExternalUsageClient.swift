@@ -73,11 +73,13 @@ enum ExternalUsageClient {
         return nil
     }
 
-    static func timestamp(_ value: Any?) -> Double? {
+    static func timestamp(_ value: Any?,
+                          using formats: (seconds: ISO8601DateFormatter, fractional: ISO8601DateFormatter)? = nil) -> Double? {
         if let n = number(value), n > 0 { return n > 10_000_000_000 ? n / 1000 : n }
         guard let text = value as? String else { return nil }
-        let formatter = ISO8601DateFormatter()
+        let formatter = formats?.seconds ?? ISO8601DateFormatter()
         if let date = formatter.date(from: text) { return date.timeIntervalSince1970 }
+        if let formats { return formats.fractional.date(from: text)?.timeIntervalSince1970 }
         formatter.formatOptions.insert(.withFractionalSeconds)
         return formatter.date(from: text)?.timeIntervalSince1970
     }
@@ -528,6 +530,11 @@ enum ExternalUsageClient {
         var activities: [ThreadActivity] = []
         var viewedByID: [String: Double] = [:]
 
+        // Parse a whole response with two independent formatters. Mutating
+        // formatOptions per field discards Foundation's prepared date parser.
+        // Keep both local so concurrent accounts never share mutable state.
+        let formats = (seconds: ISO8601DateFormatter(), fractional: ISO8601DateFormatter())
+        formats.fractional.formatOptions.insert(.withFractionalSeconds)
         for (id, rawValue) in summaries {
             guard UUID(uuidString: id) != nil,
                   let summary = rawValue as? [String: Any] else { continue }
@@ -574,9 +581,12 @@ enum ExternalUsageClient {
                 || status == "CASCADE_RUN_STATUS_CANCELING"
                 || !pendingRequests.isEmpty
 
-            let modifiedAt = timestamp(summary["lastModifiedTime"]) ?? timestamp(summary["createdTime"]) ?? 0
-            let inputAt = timestamp(summary["lastUserInputTime"]) ?? timestamp(summary["createdTime"]) ?? 0
-            let viewed = timestamp(annotations?["lastUserViewTime"])
+            let modified = timestamp(summary["lastModifiedTime"], using: formats)
+            let input = timestamp(summary["lastUserInputTime"], using: formats)
+            let created = modified == nil || input == nil ? timestamp(summary["createdTime"], using: formats) : nil
+            let modifiedAt = modified ?? created ?? 0
+            let inputAt = input ?? created ?? 0
+            let viewed = timestamp(annotations?["lastUserViewTime"], using: formats)
             if let viewed { viewedByID[id] = viewed }
 
             let markedAsUnread = (annotations?["markedAsUnread"] as? Bool) ?? false

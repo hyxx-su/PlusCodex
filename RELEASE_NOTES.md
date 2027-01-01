@@ -1,3 +1,41 @@
+# PlusCodex v1.3.0
+
+**첫 메뉴 준비 시간이 146ms에서 14ms로 줄었습니다.** 진행 중인 작업의 첫 상태 응답을 놓쳤을 때는 약 30초 걸리던 재요청을 2초 만에 시작합니다.
+
+## 더 빠른 메뉴 막대
+
+- 설정창은 처음 열 때 준비합니다. 메뉴를 연달아 열면 방금 확인한 사용량을 재사용하고, 계정이 바뀌면 바로 다시 조회합니다.
+- 아이콘의 회전은 24프레임, 초당 16회로 유지됩니다. 회전 프레임은 숫자 부분을 공유해 저장 공간을 줄였고, 화면이 잠들면 표시 갱신을 멈춥니다.
+- 작업 목록을 훑거나 스크롤해도 회색 강조는 포인터 아래 한 줄에만 남습니다.
+
+## 작업과 알림을 더 정확하게
+
+- 첫 작업 상태 응답이 누락되면 빠르게 다시 요청합니다. 기록에서 작업이 끝난 것을 먼저 확인할 수 있는 경우에는 완료 상태도 더 일찍 복구합니다.
+- 이전 작업의 승인 요청이 다음 작업의 완료 알림을 막던 문제를 수정했습니다. 같은 초에 이어진 작업도 실행 순서가 확인되면 읽음으로 올바르게 처리합니다.
+
+## 오래 켜 두는 앱을 위해
+
+- 작업 기록을 주기적으로 확인할 때 생기는 임시 객체를 조회가 끝날 때마다 정리합니다. 가상 작업 5개를 10만 번 조회한 테스트에서 누적 추가 할당량이 **259.5 MiB에서 10.7 KiB**로 줄었습니다.
+- Gemini 대화 300개를 처리하는 CPU 시간이 **192ms에서 73ms**로 줄었습니다. 꺼 둔 서비스의 설치·로그인 상태도 백그라운드에서 반복 확인하는 횟수를 줄였습니다.
+
+> 성능 수치는 v1.2.9와 v1.3.0 출시 전 빌드를 같은 입력으로 비교한 결과입니다. 첫 메뉴 준비는 각 8회, Gemini 대화 처리는 각 12회의 중앙값입니다.
+
+## 설치 및 업데이트
+
+메뉴 막대의 PlusCodex 아이콘을 우클릭하고 **업데이트 확인…**을 선택하세요. Apple Silicon Mac과 macOS 14 이상을 지원합니다. [PlusCodex-1.3.0.dmg 다운로드](https://github.com/hyxx-su/PlusCodex/releases/download/v1.3.0/PlusCodex-1.3.0.dmg)
+
+PlusCodex v1.x는 베타입니다. 이 배포본은 Apple Development 인증서로 서명했으며 Apple 공증은 적용되지 않았습니다.
+
+## English
+
+- **The first menu is ready in 14 ms, down from 146 ms.** Settings loads on demand, and rapid menu reopens can reuse a fresh usage reading from the same account.
+- When the first task status goes missing, PlusCodex requests it again in **2 seconds instead of 30**. Approvals from a previous turn no longer block completion alerts for the next one. Read status follows verified turn order even when two turns start in the same second.
+- Temporary objects are released after each history check. In a test that checked five tasks 100,000 times, the additional allocations left in memory fell from **259.5 MiB to 10.7 KiB**.
+- Processing 300 Gemini conversations took **73 ms of CPU time, down from 192 ms**. The menu bar spinner keeps its 24 frames at 16 fps, and hovering highlights one task row at a time.
+- These are targeted comparisons between v1.2.9 and the pre-release build. Choose **Check for Updates…** from the menu bar icon. Requires Apple Silicon and macOS 14 or later. Signed with Apple Development. This build has no Apple notarization.
+
+---
+
 # PlusCodex v1.2.9
 
 Codex 자동 깨우기가 Plus와 Pro 요금제에 맞춰 동작하고, 예정보다 일찍 초기화된 한도도 확인합니다.

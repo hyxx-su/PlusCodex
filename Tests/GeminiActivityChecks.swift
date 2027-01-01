@@ -17,8 +17,35 @@ import AppKit
         ]]])
     }
 
+    private static func checkMixedTimestamps() {
+        let cases: [(Any, Any, Any, Any)] = [
+            ("2026-12-25T12:30:01.015Z", "2026-12-25T12:31:00Z", "2026-12-25T21:31:01.000+09:00", 500),
+            ("2026-12-25T12:30:01Z", "2026-12-25T12:31:00.000546Z", "invalid", 500),
+            ("invalid", NSNull(), 1_800_000_000_000 as Int, "2026-01-01T00:00:00.123456789Z"),
+            (1_800_000_000_000 as Int, "1800000001", 1_800_000_002, NSNull())
+        ]
+        var entries = [String: Any]()
+        for (index, item) in cases.enumerated() {
+            let key = String(format: "00000000-0000-4000-8000-%012d", index)
+            entries[key] = ["summary": "Test", "lastUserInputTime": item.0, "lastModifiedTime": item.1,
+                "annotations": ["lastUserViewTime": item.2], "createdTime": item.3] as [String: Any]
+        }
+        let output = ExternalUsageClient.parseAntigravityTrajectories(["trajectorySummaries": entries])
+        precondition(output.activities.count == cases.count)
+        for (index, row) in output.activities.sorted(by: { $0.id < $1.id }).enumerated() {
+            let (input, modified, viewed, created) = cases[index]
+            let start = ExternalUsageClient.timestamp(input) ?? ExternalUsageClient.timestamp(created) ?? 0
+            let end = ExternalUsageClient.timestamp(modified) ?? ExternalUsageClient.timestamp(created) ?? 0
+            let read = ExternalUsageClient.timestamp(viewed)
+            precondition(row.latestTurn?.id == "step-0-" + String(start.bitPattern, radix: 16))
+            precondition(row.updatedAt == end && output.viewedAt[row.id] == read)
+            precondition(row.unread == (read.map { end > $0 + 0.05 } != false))
+        }
+    }
+
     static func main() {
         _ = NSApplication.shared
+        checkMixedTimestamps()
         let suite = "PlusCodex.GeminiActivityChecks.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -150,6 +177,7 @@ import AppKit
             "Accessibility setup belongs to Gemini activation, not its context menu")
         verifyAccountIsolation(defaults: defaults)
         verifyPolling(defaults: defaults)
+        verifyMonitoringSignals()
         print("PASS: foreground URL validation, stale-view cleanup, reading dwell, other-chat isolation, permission fallback, reconnect/sleep guards and new-turn notifications")
         print("PASS: Gemini completion/failure/attention callbacks, same-step new turns, stable task identity, external reads, no duplicate alerts, initial cleanup and explicit unread")
     }
@@ -215,6 +243,75 @@ import AppKit
         settings.setEnabled(true, for: .gemini)
         controller.testHookApplyActivities([pending])
         precondition(attention == 5, "Disabling must also end an unidentified notification session")
+    }
+
+    private static func verifyMonitoringSignals() {
+        let suite = "PlusCodex.GeminiActivityChecks.signals.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ProviderSettings(defaults: defaults)
+        settings.setEnabled(true, for: .gemini)
+        let running = snapshot(modified: 1000, running: true)
+        let finished = snapshot(viewed: 1010)
+        let other = snapshot(running: true, taskID: UUID().uuidString).activities
+        let pending = snapshot(input: 1040, modified: 1042, waiting: true)
+        var now: TimeInterval = 10
+        var probes = 0, fetches = 0, loginChecks = 0
+        let source = ProviderStatusController.GeminiActivitySource(uptime: { now },
+            running: { probes += 1; return true }, foregroundPID: { nil },
+            loginRevision: { loginChecks += 1; return nil }, fetch: {
+                fetches += 1
+                switch fetches {
+                case 1: return running
+                case 2: return (finished.activities + other, finished.viewedAt)
+                case 3: return (other + finished.activities, finished.viewedAt)
+                case 4: return nil
+                default: return pending
+                }
+            })
+        let controller = ProviderStatusController(provider: .gemini, settings: settings,
+            geminiAvailability: { .readyToCheck }, geminiAccessibilityGranted: { true },
+            fetchUsage: { _ in preconditionFailure("Offline fixture must not request quota") },
+            authenticationRevision: { _ in preconditionFailure("Unexpected credential check") },
+            activitySource: source, activityDefaults: defaults)
+        controller.presentation(offline: true, checking: false)
+        var completions = 0, reads = 0, requests = 0
+        controller.onCompletion = { _ in completions += 1 }
+        controller.onRead = { _ in reads += 1 }
+        controller.onAttention = { _ in requests += 1 }
+        func signal() {
+            controller.startActivityMonitoring()
+            waitFor { !controller.testHookActivityPolling }
+        }
+        signal()
+        now += 0.125
+        for _ in 0..<60 { signal() }
+        precondition(probes == 1 && fetches == 1 && loginChecks == 2)
+        now += 0.125
+        signal()
+        precondition(completions == 1 && reads == 0)
+        signal()
+        precondition(fetches == 3 && reads == 1 && completions == 1,
+                     "Reordering identical rows must still acknowledge a fresh completion once")
+        now += 0.25
+        signal()
+        signal()
+        precondition(fetches == 5 && requests == 1, "An unsuccessful poll must allow immediate recovery")
+        controller.menuWillOpen(controller.testHookMenu)
+        waitFor { !controller.testHookActivityPolling }
+        controller.menuDidClose(controller.testHookMenu)
+        precondition(fetches == 6 && requests == 1, "A menu poll is immediate without repeating the alert")
+        let request = pending.activities[0].pendingRequests.first!.identity
+        precondition(controller.isAttentionRequestCurrent(id: id, identity: request))
+        settings.setEnabled(false, for: .gemini)
+        controller.synchronize(background: true)
+        precondition(!controller.isAttentionRequestCurrent(id: id, identity: request))
+        settings.setEnabled(true, for: .gemini)
+        signal()
+        precondition(probes == 7 && fetches == 7 && loginChecks == 14 && requests == 2,
+                     "Re-enabling starts a fresh session with both login checks")
+        settings.setEnabled(false, for: .gemini)
+        controller.synchronize(background: true)
     }
 
     private static func verifyPolling(defaults: UserDefaults) {

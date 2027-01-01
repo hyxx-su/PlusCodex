@@ -123,6 +123,9 @@ struct ThreadActivity: Equatable {
     var isQuietHistoryTurn = false
     var provider: AIProvider = .codex
     var apiKeyScope: String? = nil
+    // Kept with this exact turn until its read receipt arrives. Only ordered
+    // history establishes the predecessor, never equal timestamps alone.
+    var priorCompletionAtSameTime: String? = nil
     var statusLabel: String {
         !stateConfirmed ? L10n.text("작업 상태 확인 불가")
             : isRunning ? L10n.text("작업 중") : L10n.text("완료 · 미확인")
@@ -150,14 +153,24 @@ struct ThreadActivity: Equatable {
         Self.isApprovalWaitingRuntime(runtime)
             || activeFlags.contains(where: Self.isApprovalWaitingRuntime)
     }
+    private func belongsToCurrentTurn(_ request: PendingThreadRequest) -> Bool {
+        // Request indices must survive a turn-only IPC patch. An identified
+        // request from an earlier turn must not hold the new turn open.
+        guard let owner = request.turnID, !owner.isEmpty,
+              let current = latestTurn?.id, !current.isEmpty else { return true }
+        return owner == current
+    }
     var isWaitingForApproval: Bool {
-        hasApprovalFlag || pendingRequests.contains(where: { $0.kind.isApproval })
+        hasApprovalFlag || pendingRequests.contains { $0.kind.isApproval && belongsToCurrentTurn($0) }
+    }
+    var isWaitingForInput: Bool {
+        hasApprovalFlag || pendingRequests.contains(where: belongsToCurrentTurn)
     }
     // The runtime can become idle before the corresponding turn status arrives.
     var hasUnfinishedIdleTurn: Bool { runtime == "idle" && latestTurn?.isTerminal == false }
 
     var isRunning: Bool {
-        runtime == "active" || hasUnfinishedIdleTurn || isWaitingForApproval || !pendingRequests.isEmpty
+        runtime == "active" || hasUnfinishedIdleTurn || isWaitingForInput
     }
     var isVisible: Bool { isRunning || (runtime == "idle" && unread) }
     var url: URL? {
@@ -193,6 +206,7 @@ struct CompletionTracker {
     private var nextExpiry = Date.distantFuture
     private var expiredCompletionThrough: TimeInterval = 0
     private var needsPersistence = false
+    var needsMaintenance: Bool { needsPersistence || Date() >= nextExpiry }
     private let storageKey: String
     private var previous: [String: ThreadActivity] = [:]
     private let sessionStartedAtMs = Date().timeIntervalSince1970 * 1000
@@ -280,7 +294,7 @@ struct CompletionTracker {
                 let observedTurn = observedRunningTurn || firstObservedRecentTerminalTurn
                 // Runtime and turn patches can arrive separately. An outstanding
                 // request is not completion, even if a terminal turn is present.
-                let waitingForInput = activity.isWaitingForApproval || !activity.pendingRequests.isEmpty
+                let waitingForInput = activity.isWaitingForInput
                 let terminalResolved = !waitingForInput && (turn.status != "completed" || !activity.isRunning)
                 if observedTurn, terminalResolved, let result = recordTerminal(activity, now: now) {
                     results.append(result)
@@ -492,7 +506,9 @@ struct ThreadActivityReadReceipts {
             // A receipt naming a later turn also retires the older row. The
             // receipt's delivery timestamp alone cannot establish that order.
             guard let newer = activity.latestTurn, pending.startedAtMs > 0,
-                  newer.startedAtMs > pending.startedAtMs else { return }
+                  newer.startedAtMs > pending.startedAtMs ||
+                    (newer.startedAtMs == pending.startedAtMs && activity.priorCompletionAtSameTime == pending.id)
+            else { return }
         }
         acknowledge(activity)
     }
@@ -542,9 +558,11 @@ final class ThreadActivityMonitor {
     private var socketFD: Int32 = -1
     private var clientID = ""
     private var pending = Data()
-    private var snapshotRequests: [String: Date] = [:]
+    private var snapshotRequests: [String: (sentAt: Date, initial: Bool)] = [:]
+    private static let initialSnapshotTimeout: TimeInterval = 2
+    private static let firstTurnProbeDelay: TimeInterval = 3
     private static let turnProbeInterval: TimeInterval = 10
-    private var turnProbes: [String: (turnID: String, due: TimeInterval)] = [:]
+    private var turnProbes: [String: (turnID: String, due: TimeInterval, regularDue: TimeInterval)] = [:]
     private var recoveredTurns: [String: CodexHistoryActivity.TerminalTurn] = [:]
     private var candidateDatabase: OpaquePointer?
     private var candidateDatabaseIdentity: String?
@@ -890,11 +908,15 @@ final class ThreadActivityMonitor {
     private func run() {
         while true {
             do {
-                try connect()
-                usingHistoryFallback = false
-                try send(["type": "request", "requestId": UUID().uuidString,
-                          "method": "initialize", "version": 0,
-                          "params": ["clientType": "codex-quota"]])
+                // The queue runs for the life of the app. Even a missing socket
+                // creates temporary Foundation objects before the IPC loop starts.
+                try autoreleasepool {
+                    try connect()
+                    usingHistoryFallback = false
+                    try send(["type": "request", "requestId": UUID().uuidString,
+                              "method": "initialize", "version": 0,
+                              "params": ["clientType": "codex-quota"]])
+                }
                 var refreshAt = Date.distantPast
                 let initializationDeadline = Date().addingTimeInterval(10)
                 var bytes = [UInt8](repeating: 0, count: 65536)
@@ -911,7 +933,15 @@ final class ThreadActivityMonitor {
                         refreshAt = .distantPast
                     }
                     if clientID.isEmpty && Date() >= initializationDeadline { throw ActivityError.connection }
-                    if !clientID.isEmpty && Date() >= refreshAt {
+                    // Only missing first responses get a single early retry. Re-read
+                    // ownership before resubscribing, never trust a broadcast alone.
+                    let now = Date()
+                    let retryInitial = activePrincipal != nil && !awaitingSnapshots.isEmpty
+                        && snapshotRequests.contains { id, request in
+                            request.initial && awaitingSnapshots.contains(id)
+                                && now.timeIntervalSince(request.sentAt) >= Self.initialSnapshotTimeout
+                        }
+                    if !clientID.isEmpty && (now >= refreshAt || retryInitial) {
                         try refreshCandidates()
                         refreshConnectedActivity(state: candidateDatabase, home: Self.codexHome,
                                                  desktopLaunchedAt: Self.desktopLaunchDate)
@@ -984,7 +1014,7 @@ final class ThreadActivityMonitor {
                 recoveredTurns.removeAll()
                 if runHistoryFallback() { continue }
                 usingHistoryFallback = false
-                publish(connected: false)
+                autoreleasepool { publish(connected: false) }
                 if case ActivityError.protocolMismatch = error {
                     if !reportingIncompatibility {
                         reportingIncompatibility = true
@@ -1004,8 +1034,13 @@ final class ThreadActivityMonitor {
         let safetyPoll: TimeInterval = 2
         let retryAt = ProcessInfo.processInfo.systemUptime + 3 * safetyPoll
         repeat {
-            historyChanges?.synchronizeWatches()
-            guard refreshHistoryFallback() else { return false }
+            // Drain temporary URLs and NSRunningApplication instances before
+            // waiting for the next database change, including on failed reads.
+            let refreshed = autoreleasepool {
+                historyChanges?.synchronizeWatches()
+                return refreshHistoryFallback()
+            }
+            guard refreshed else { return false }
             let interval = min(safetyPoll, retryAt - ProcessInfo.processInfo.systemUptime)
             if interval <= 0 { return true }
             if let historyChanges { historyChanges.wait(upTo: interval) }
@@ -1020,16 +1055,36 @@ final class ThreadActivityMonitor {
         synchronizeAccount()
         let account = activeAccount
         let generation = activeGeneration
-        guard account != nil, let principal = activePrincipal, let launched = Self.desktopLaunchDate else { return false }
+        guard account != nil, let principal = activePrincipal else { return false }
+        var launch = Self.desktopLaunchDate
+        if launch == nil && usingHistoryFallback {
+            // LaunchServices can briefly return no running application. Confirm
+            // once on the monitor queue without reusing an earlier launch date.
+            Thread.sleep(forTimeInterval: 0.05)
+            launch = Self.desktopLaunchDate
+        }
+        guard let launched = launch, accountIsCurrent(account, generation: generation) else { return false }
         do {
             let snapshot = try CodexHistoryActivity.read(home: Self.codexHome,
                 desktopLaunchedAt: launched, principal: principal, retainingIDs: Set(activities.keys),
                 observedTurns: activities.compactMapValues(\.latestTurn), legacyNotBefore: legacyHistoryNotBefore,
                 rollout: historyRollout)
             guard accountIsCurrent(account, generation: generation) else { return false }
-            if !usingHistoryFallback {
+            let alreadyMonitoring = usingHistoryFallback
+            if !alreadyMonitoring {
                 NSLog("PlusCodex activity monitor: using read-only paginated history metadata")
                 usingHistoryFallback = true
+            }
+            // Unrelated WAL writes can wake the watcher repeatedly. Skip only an
+            // identical, fully confirmed projection with no time-dependent work.
+            if alreadyMonitoring, hasPublished, lastConnected, !reportingIncompatibility,
+               !attentionTracker.hasPendingFallback, !completionTracker.needsMaintenance,
+               pendingReadActivities.isEmpty, awaitingSnapshots.isEmpty, apiKeyScope == nil,
+               snapshot.previousTurns.isEmpty, snapshot.previousReadTurnIDs.isEmpty,
+               snapshot.archivedIDs.isEmpty, snapshot.readIDs == historyReadIDs,
+               snapshot.resumedIDs == resumedIDs, snapshot.activities.count == activities.count,
+               snapshot.activities.allSatisfy({ $0.stateConfirmed && activities[$0.id] == $0 }) {
+                return true
             }
             applyHistorySnapshot(snapshot)
             return true
@@ -1121,6 +1176,11 @@ final class ThreadActivityMonitor {
         let previousResumes = resumedIDs
         let rows = Dictionary(uniqueKeysWithValues: snapshot.activities.map { activity in
             var row = activity
+            if let latest = row.latestTurn, latest.isTerminal,
+               let prior = previous[row.id], prior.latestTurn?.id == latest.id,
+               prior.latestTurn?.startedAtMs == latest.startedAtMs {
+                row.priorCompletionAtSameTime = prior.priorCompletionAtSameTime
+            }
             // A read receipt can lag behind the history transaction. Preserve a
             // locally observed result until that exact turn is acknowledged.
             if row.latestTurn?.status == "completed", !snapshot.readIDs.contains(row.id),
@@ -1162,6 +1222,10 @@ final class ThreadActivityMonitor {
                       let prior = previous[row.id]?.latestTurn, let latest = activities[row.id]?.latestTurn,
                       prior.id != latest.id, turn.id != latest.id else { continue }
                 advancedThreads.insert(row.id)
+                if latest.isTerminal, turn.status == "completed", turn.startedAtMs > 0,
+                   turn.startedAtMs == latest.startedAtMs, !isRetiredResume(row) {
+                    activities[row.id]?.priorCompletionAtSameTime = turn.id
+                }
                 let read = reads[row.id] == turn.id
                 if read { reads.removeValue(forKey: row.id) }
                 record(row, read: read)
@@ -1192,7 +1256,12 @@ final class ThreadActivityMonitor {
             let prior = previous[row.id]
             let alreadyRead = historyReadIDs.contains(row.id) && prior?.latestTurn?.id == row.latestTurn?.id
             if row.stateConfirmed && snapshot.readIDs.contains(row.id) {
-                if !alreadyRead { pendingReadActivities[row.id] = row }
+                if !alreadyRead {
+                    var receipt = row
+                    receipt.priorCompletionAtSameTime = activities[row.id]?.priorCompletionAtSameTime
+                    pendingReadActivities[row.id] = receipt
+                    activities[row.id]?.priorCompletionAtSameTime = nil
+                }
                 confirmedReads.insert(row.id)
             } else if alreadyRead && !row.isRunning {
                 // A temporarily missing pointer must not re-acknowledge this turn.
@@ -1276,10 +1345,13 @@ final class ThreadActivityMonitor {
     /// A revision gap can affect every arriving patch until its snapshot arrives.
     /// Send only one recovery request in that interval, not one full history per patch.
     private func requestSnapshot(_ id: String, now: Date = Date()) throws {
-        if let requested = snapshotRequests[id], now.timeIntervalSince(requested) < 30 { return }
+        if let requested = snapshotRequests[id] {
+            let delay = requested.initial ? Self.initialSnapshotTimeout : 30
+            if now.timeIntervalSince(requested.sentAt) < delay { return }
+        }
         try follow(id, enabled: false)
         try follow(id, enabled: true)
-        snapshotRequests[id] = now
+        snapshotRequests[id] = (now, false)
     }
 
     private static var codexHome: URL {
@@ -1409,7 +1481,8 @@ final class ThreadActivityMonitor {
         for id in candidates.intersection(followed) {
             let row = activities[id].map(reportedActivity)
             guard ThreadRecoveryPolicy.shouldRefreshReadState(runtime: row?.runtime, unread: row?.unread,
-                awaitingSnapshot: awaitingSnapshots.contains(id), recoveryDue: recoveryDue) else { continue }
+                awaitingSnapshot: awaitingSnapshots.contains(id),
+                recoveryDue: recoveryDue || snapshotRequests[id]?.initial == true) else { continue }
             // Do not request another full history while one is outstanding.
             // Read broadcasts still apply immediately; a lost response retries.
             try requestSnapshot(id, now: now)
@@ -1420,7 +1493,7 @@ final class ThreadActivityMonitor {
             // remains eligible for bounded retry on the next recovery cycle.
             awaitingSnapshots.insert(id)
             try follow(id, enabled: true)
-            snapshotRequests[id] = now
+            snapshotRequests[id] = (now, true)
         }
         followed = candidates
     }
@@ -1428,7 +1501,7 @@ final class ThreadActivityMonitor {
     private func observeStreamTurn(_ row: ThreadActivity, revisionChanged: Bool) {
         let id = row.id
         guard let turn = row.latestTurn, !turn.id.isEmpty,
-              row.pendingRequests.isEmpty, !row.isWaitingForApproval,
+              !row.isWaitingForInput,
               row.runtime == "active" || row.runtime == "idle" else {
             turnProbes[id] = nil
             recoveredTurns[id] = nil
@@ -1446,7 +1519,8 @@ final class ThreadActivityMonitor {
         if !unresolved {
             turnProbes[id] = nil
         } else if revisionChanged || turnProbes[id]?.turnID != turn.id {
-            turnProbes[id] = (turn.id, ProcessInfo.processInfo.systemUptime + Self.turnProbeInterval)
+            let now = ProcessInfo.processInfo.systemUptime
+            turnProbes[id] = (turn.id, now + Self.firstTurnProbeDelay, now + Self.turnProbeInterval)
         }
     }
 
@@ -1474,7 +1548,12 @@ final class ThreadActivityMonitor {
             due[id] = probe.turnID
         }
         guard !due.isEmpty, accountIsCurrent(account, generation: generation) else { return }
-        for (id, turnID) in due { turnProbes[id] = (turnID, now + Self.turnProbeInterval) }
+        for (id, turnID) in due {
+            guard let probe = turnProbes[id] else { continue }
+            // An early look must never push the original check into the future.
+            let next = now < probe.regularDue ? probe.regularDue : now + Self.turnProbeInterval
+            turnProbes[id] = (turnID, next, next)
+        }
         guard let terminals = try? CodexHistoryActivity.terminalTurns(home: home, principal: principal, observed: due),
               accountIsCurrent(account, generation: generation) else { return }
         for (id, terminal) in terminals {

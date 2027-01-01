@@ -143,7 +143,19 @@ private func checkStatusBarRendering() {
             button.setAccessibilityLabel(provider.name + " usage")
             renderer.display(on: button, frame: nil)
             let nativeWidth = button.bounds.width
-            for frame in 0..<48 { renderer.display(on: button, frame: frame) }
+            var cycle: [[Data]] = []
+            for frame in 0..<48 {
+                renderer.display(on: button, frame: frame)
+                let pixels = button.image!.representations.map { rep -> Data in
+                    let bitmap = rep as! NSBitmapImageRep
+                    return Data(bytes: bitmap.bitmapData!, count: bitmap.bytesPerRow * bitmap.pixelsHigh)
+                }
+                if frame < 24 { cycle.append(pixels) }
+                else { precondition(cycle[frame - 24] == pixels, "A cached rotation must replay every original pixel") }
+            }
+            precondition(cycle[0] != cycle[1], "An animation must actually change the rendered icon")
+            let uncropped = cycle[0].reduce(0) { $0 + $1.count } * 24
+            precondition(renderer.bitmapBytes < uncropped / 2, "Keep only one copy of the full-width title")
             precondition(abs(button.bounds.width - nativeWidth) < 0.5,
                          "Preparing frames must preserve native menu-bar width")
             precondition(renderer.cachedFrameCount == 24 && renderer.bitmapBytes <= 8 * 1024 * 1024)

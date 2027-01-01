@@ -21,6 +21,7 @@ import AppKit
             }
             return
         }
+        verifyBackgroundSynchronization()
         precondition(ClaudeAvailability.classify(desktopInstalled: false, cliInstalled: false,
                                                  subscriptionType: "free") == .notInstalled)
         precondition(ClaudeAvailability.classify(desktopInstalled: true, cliInstalled: false,
@@ -447,6 +448,49 @@ import AppKit
             try opaque.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path))
         }
         print("PASS: provider defaults, persistence, independent settings, usage parsing, missing/invalid data, expiry, logos, settings UI")
+    }
+
+    private static func verifyBackgroundSynchronization() {
+        let suite = "PlusCodex.ProviderChecks.background.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ProviderSettings(defaults: defaults)
+        for provider in [AIProvider.claude, .grok, .gemini] {
+            settings.setEnabled(false, for: provider)
+            var installed = false, checks = 0, permissionChecks = 0
+            var states: [String] = []
+            let controller = ProviderStatusController(provider: provider, settings: settings,
+                claudeAvailability: { checks += 1; return installed ? .availableOrUnknown : .notInstalled },
+                grokAvailability: { checks += 1; return installed ? .readyToCheck : .notInstalled },
+                geminiAvailability: { checks += 1; return installed ? .readyToCheck : .notInstalled },
+                geminiAccessibilityGranted: { permissionChecks += 1; return false },
+                fetchUsage: { _ in preconditionFailure("Unexpected usage fetch") },
+                authenticationRevision: { _ in preconditionFailure("Unexpected credential check") },
+                activitySource: .init(running: { preconditionFailure("Unexpected monitoring") },
+                    foregroundPID: { nil }, loginRevision: { preconditionFailure("Unexpected login check") },
+                    fetch: { preconditionFailure("Unexpected trajectory request") }), activityDefaults: defaults)
+            controller.onState = { states.append($0) }
+            controller.startActivityMonitoring()
+            for _ in 0..<60 { controller.synchronize(background: true) }
+            precondition(checks == 1 && states == [L10n.text("미설치")],
+                         "\(provider) must only run the initial disabled synchronization")
+            installed = true
+            controller.synchronize()
+            precondition(checks == 2 && states.last == L10n.text("메뉴바에서 꺼짐") && permissionChecks == 0)
+            settings.setEnabled(true, for: provider)
+            settings.setEnabled(false, for: provider)
+            controller.synchronize(background: true)
+            precondition(checks == 3 && states.count == 3, "A new disabled generation still needs cleanup")
+
+            installed = provider == .gemini
+            settings.setEnabled(true, for: provider)
+            controller.synchronize(background: true)
+            precondition(!settings.enabled(provider) && !controller.testHookHasStatusItem)
+            precondition(permissionChecks == (provider == .gemini ? 1 : 0))
+            precondition(states.last == L10n.text(provider == .gemini ? "손쉬운 사용 권한이 필요합니다" : "미설치"))
+            for _ in 0..<60 { controller.synchronize(background: true) }
+            precondition(checks == 4 && states.count == 4, "Automatic disablement already cleaned up")
+        }
     }
 
     private static func verifyCooldowns(settings: ProviderSettings, snapshot: QuotaSnapshot,

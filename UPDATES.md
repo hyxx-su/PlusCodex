@@ -61,7 +61,7 @@ v1.0.5로 올라오는 과정 자체에는 이전 버전의 업데이트 동작�
 
 ## 배포 제한
 
-현재 Apple Silicon / macOS 14 이상 전용입니다. v1.2.9 배포본은 Apple Development 서명을 사용하며
+현재 Apple Silicon / macOS 14 이상 전용입니다. v1.3.0 배포본은 Apple Development 서명을 사용하며
 Developer ID 서명과 Apple 공증은 적용되지 않았습니다.
 Sparkle 서명은 업데이트 출처와 무결성을 검증하지만 macOS Gatekeeper 공증을 대체하지 않습니다.
 실서비스 배포 전에 Developer ID 서명·공증과 별도 Mac에서의 설치·업데이트 검증을 권장합니다.

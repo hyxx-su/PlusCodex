@@ -3,6 +3,7 @@ import AppKit
 /// Owns one additional provider's status item and independent refresh lifecycle.
 final class ProviderStatusController: NSObject, NSMenuDelegate {
     struct GeminiActivitySource {
+        var uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
         var running: () -> Bool = {
             AntigravityConversationReader.bundleIDs.contains {
                 !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty
@@ -39,11 +40,12 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
     private var offline = false
     private var checking = false
     private var menuTracking = false
-    private var previouslyEnabled = false
+    private var lastSync: (enabled: Bool, generation: Int)?
     private var activities: [ThreadActivity] = []
     private var activityConnected = false
     private var activityMonitoringStarted = false
     private var activityPolling = false
+    private var lastActivityPoll: (started: TimeInterval, generation: Int)?
     private var activityGeneration = 0
     private var activityLoginRevision: Data?
     private var activityCredentialRevision: Data?
@@ -58,6 +60,9 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
     private var selectedActivityAccount: String?
     private var iconUnavailable = false
     private var spinTimer: Timer?
+    var statusMotionSuspended = false {
+        didSet { if oldValue != statusMotionSuspended { updateStatusSpinner() } }
+    }
     private lazy var statusImageRenderer = StatusBarImageRenderer(provider: provider)
     private var spinFrame = 0
     var onOpen: (() -> Void)?
@@ -140,9 +145,10 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
 
     @objc private func foregroundApplicationChanged() {
         resetVisibleReadCandidate()
-        guard activitySource.foregroundPID() != nil else { return }
+        guard activityMonitoringStarted, !activityPolling, settings.enabled(.gemini),
+              let pid = activitySource.foregroundPID() else { return }
         // Reuse the guarded poll: activation must not start overlapping requests.
-        pollActivities()
+        pollActivities(activatedPID: pid)
     }
 
     private func scheduleVisibleReadConfirmation(observedAt: Double) {
@@ -167,7 +173,7 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
     func startActivityMonitoring() {
         guard provider == .gemini else { return }
         activityMonitoringStarted = true
-        updateActivityMonitoring()
+        updateActivityMonitoring(background: true)
     }
 
     func isAttentionRequestCurrent(id: String, identity: String?) -> Bool {
@@ -184,6 +190,7 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
         let resolved = trimmed.isEmpty ? nil : "gemini:" + trimmed
         guard resetSession || selectedActivityAccount != resolved || activityLoginRevision != loginRevision else { return }
         activityGeneration += 1
+        lastActivityPoll = nil
         activityLoginRevision = loginRevision
         selectedActivityAccount = resolved
         // An unidentified session must not inherit another account's persistent receipts.
@@ -202,16 +209,22 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
         updateActivityView()
     }
 
-    private func updateActivityMonitoring() {
+    private func updateActivityMonitoring(background: Bool) {
         guard provider == .gemini else { return }
         if activityMonitoringStarted && settings.enabled(.gemini) {
             if activityTimer == nil {
-                let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
+                let timer = Timer(fire: Date().addingTimeInterval(2), interval: 2, repeats: true) { [weak self] _ in
                     self?.pollActivities()
                 }
                 activityTimer = timer
                 RunLoop.main.add(timer, forMode: .common)
                 RunLoop.main.add(timer, forMode: .eventTracking)
+            } else if background, !attentionTracker.hasPendingFallback, let lastActivityPoll,
+                      lastActivityPoll.generation == settings.generation(.gemini),
+                      activitySource.uptime() - lastActivityPoll.started < 0.25 {
+                // Only redundant background signals share a recent poll. The periodic
+                // timer, foreground, menu, read confirmation and stale-worker retry never wait.
+                return
             }
             pollActivities()
         } else if activityTimer != nil || activityConnected || !activities.isEmpty || selectedActivityAccount != nil {
@@ -222,9 +235,13 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
         }
     }
 
-    private func pollActivities() {
-        guard activityMonitoringStarted, provider == .gemini, settings.enabled(.gemini), !activityPolling else { return }
+    private func pollActivities(activatedPID: pid_t? = nil) {
+        guard activityMonitoringStarted, provider == .gemini, !activityPolling, settings.enabled(.gemini) else { return }
+        lastActivityPoll = nil
+        let started = activitySource.uptime()
+        let generation = settings.generation(.gemini)
         guard activitySource.running() else {
+            lastActivityPoll = (started, generation)
             resetVisibleReadCandidate()
             if activityConnected || !activities.isEmpty {
                 activities = []
@@ -235,10 +252,9 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
             return
         }
         activityPolling = true
-        let generation = settings.generation(.gemini)
         let accountGeneration = activityGeneration
         let source = activitySource
-        let foregroundPID = source.foregroundPID()
+        let foregroundPID = activatedPID ?? source.foregroundPID()
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let login = source.loginRevision()
             let fetched = source.fetch()
@@ -259,6 +275,7 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
                     return
                 }
                 if let fetched {
+                    self.lastActivityPoll = (started, generation)
                     let stillVisible = foregroundPID != nil
                         && source.foregroundPID() == foregroundPID
                     self.applyPolledActivities(fetched.activities, viewedAt: fetched.viewedAt, connected: true,
@@ -292,67 +309,87 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
             visibleReadCandidate = (row.id, turn, row.updatedAt,
                                     sameResult ? previousCandidate!.since : observedAt)
         }
-        let previousIDs = Set(activities.map(\.id))
-        let currentIDs = Set(rows.map(\.id))
-        for removedID in previousIDs.subtracting(currentIDs) {
-            readReceipts.forget(removedID)
-            acknowledgedReadTurns.removeValue(forKey: removedID)
+        var unchanged = connected && activityConnected && activities.count == rows.count
+        if activities != rows {
+            // Trajectory summaries come from a dictionary. A different enumeration
+            // order alone changes neither the tracked requests nor the sorted menu.
+            var previous = Dictionary(activities.enumerated().lazy.map { ($0.element.id, $0.offset) },
+                                      uniquingKeysWith: { _, last in last })
+            for row in rows {
+                guard let index = previous.removeValue(forKey: row.id) else {
+                    unchanged = false
+                    continue
+                }
+                if unchanged && activities[index] != row { unchanged = false }
+            }
+            for removedID in previous.keys {
+                readReceipts.forget(removedID)
+                acknowledgedReadTurns.removeValue(forKey: removedID)
+            }
         }
+        // Completion records expire and an unidentified approval may now be due.
         let turnResults = completionTracker.update(rows, connected: connected)
-        let attentionEvents = attentionTracker.update(rows, connected: connected)
+        let attentionEvents = unchanged && !attentionTracker.hasPendingFallback
+            ? [] : attentionTracker.update(rows, connected: connected)
         activities = rows
         activityConnected = connected
         if connected && !rows.isEmpty { onActivityUpdate?() }
-        var completedAny = false
+        var needsViewUpdate = !unchanged || !turnResults.isEmpty
         for result in turnResults {
             switch result.kind {
             case .completed:
-                completedAny = true
                 readReceipts.markCompleted(result.activity)
                 onCompletion?(result.activity)
             case .failed:
-                completedAny = true
                 onFailure?(result.activity)
             }
         }
         for event in attentionEvents {
             onAttention?(event)
         }
-        let justFinished = Set(turnResults.map { $0.activity.id })
+        let justFinished = Set(turnResults.lazy.map { $0.activity.id })
         for activity in rows {
-            let timestampRead = !activity.unread
-                && viewedAt[activity.id].map { $0 + 0.05 >= activity.updatedAt } == true
-            guard connected, activity.stateConfirmed, !activity.isRunning,
-                  timestampRead || foregroundReadID == activity.id,
-                  !justFinished.contains(activity.id) else { continue }
+            guard connected, activity.stateConfirmed,
+                  !activity.unread || foregroundReadID == activity.id else { continue }
             let identity = activity.latestTurn?.id ?? String(activity.updatedAt)
             guard acknowledgedReadTurns[activity.id] != identity else { continue }
+            let timestampRead = !activity.unread
+                && viewedAt[activity.id].map { $0 + 0.05 >= activity.updatedAt } == true
+            guard timestampRead || foregroundReadID == activity.id, !activity.isRunning,
+                  !justFinished.contains(activity.id) else { continue }
             // Let a fresh completion submit first. The next poll can acknowledge
             // an already-open result without requiring another view-time change.
             acknowledgedReadTurns[activity.id] = identity
             readReceipts.acknowledgeExternally(activity)
+            needsViewUpdate = true
             onRead?(activity)
         }
         scheduleVisibleReadConfirmation(observedAt: observedAt)
-        updateActivityView()
-        if completedAny {
+        updateActivityView(rowsUnchanged: !needsViewUpdate)
+        if !turnResults.isEmpty {
+            // Even an identical next snapshot can now acknowledge the result.
+            lastActivityPoll = nil
             nextFetch = .distantPast
             refresh()
         }
     }
 
-    func synchronize() {
+    func synchronize(background: Bool = false) {
+        let enabled = settings.enabled(provider)
+        if background, !enabled, lastSync?.enabled == false, lastSync?.generation == settings.generation(provider),
+           item == nil, activityTimer == nil, !activityConnected, activities.isEmpty,
+           selectedActivityAccount == nil { return }
         let wasVisible = hasVisibleStatusItem
         defer {
-            updateActivityMonitoring()
+            // Availability or permission checks can disable the provider during this call.
+            lastSync = (settings.enabled(provider), settings.generation(provider))
+            updateActivityMonitoring(background: background)
             updateStatusSpinner()
             if wasVisible != hasVisibleStatusItem { onVisibilityChange?() }
         }
-        let enabled = settings.enabled(provider)
         // An explicit retry may clear an expired delay, but must not bypass
         // a server-provided Retry-After window.
-        if enabled && !previouslyEnabled { nextFetch = .distantPast }
-        previouslyEnabled = enabled
+        if enabled && lastSync?.enabled != true { nextFetch = .distantPast }
         if provider == .claude {
             let availability = claudeAvailability()
             if availability != .availableOrUnknown {
@@ -640,7 +677,7 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
         updateActivityView()
     }
 
-    private func updateActivityView() {
+    private func updateActivityView(rowsUnchanged: Bool = false) {
         updateStatusSpinner()
         let showingPreviousUsage = failure != nil
             && QuotaMenuView.canShowPreviousUsage(snapshot?.quota, updatedAt: snapshotAt)
@@ -650,6 +687,7 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
             if !activityItem.isHidden { activityItem.isHidden = true }
             return
         }
+        if rowsUnchanged && !menuTracking { return }
         let visible = readReceipts.visibleRows(activities)
         if visible.isEmpty {
             if let view = activityItem.view as? ThreadActivityView {
@@ -690,7 +728,7 @@ final class ProviderStatusController: NSObject, NSMenuDelegate {
     }
 
     private func updateStatusSpinner() {
-        let spinning = item != nil && statusIconSpinning
+        let spinning = !statusMotionSuspended && item != nil && statusIconSpinning
         if spinning, spinTimer == nil {
             let timer = Timer(timeInterval: 1.0 / 16, repeats: true) { [weak self] _ in
                 guard let self else { return }
