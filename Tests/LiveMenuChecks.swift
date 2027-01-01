@@ -3,6 +3,8 @@ import AppKit
 @main struct LiveMenuChecks {
     static func main() {
         _ = NSApplication.shared
+        checkMenuReadCoalescing()
+        checkDisplaySuspension()
         checkProviderPanelReuse()
         checkAPIKeyLogin()
         func quota(_ used: Double) -> Quota {
@@ -12,6 +14,7 @@ import AppKit
         delegate.testHookSetActivities([], connected: true)
         delegate.testHookSetQuota(quota(10))
         delegate.testHookRenderForMenu()
+        precondition(!delegate.testHookSettingsLoaded, "A background menu refresh must not build the settings window")
         let menu = delegate.testHookMenu!
         let panel = delegate.testHookDashboardView as! QuotaMenuView
         let list = menu.items.compactMap { $0.view as? ThreadActivityView }.first!
@@ -268,6 +271,47 @@ private func checkAPIKeyLogin() {
     precondition((delegate.testHookDashboardView as? QuotaMenuView)?.showsFailureScreen == true)
     precondition(delegate.testHookMenuBarText != "API" && list.frame.height == 0)
     print("PASS: API key menu, task counts, repeated refresh, unknown identity and sign-out")
+}
+
+private func checkDisplaySuspension() {
+    let delegate = AppDelegate()
+    delegate.testHookRenderForMenu()
+    delegate.testHookSetActivities([ThreadActivity(id: "running", title: "Test", runtime: "active",
+                                                   unread: false, updatedAt: 1)])
+    let menu = delegate.testHookMenu!
+    let view = menu.items.compactMap { $0.view as? ThreadActivityView }.first!
+    let before = view.frame
+    func apply(_ name: Notification.Name, suspended: Bool) {
+        delegate.statusDisplayChanged(Notification(name: name))
+        precondition(delegate.statusMotionSuspended == suspended)
+        precondition(delegate.testHookMenu === menu && view.frame == before && !delegate.testHookSettingsLoaded)
+    }
+    apply(NSWorkspace.screensDidSleepNotification, suspended: true)
+    apply(NSWorkspace.sessionDidResignActiveNotification, suspended: true)
+    apply(NSWorkspace.screensDidWakeNotification, suspended: true)
+    apply(NSWorkspace.sessionDidBecomeActiveNotification, suspended: false)
+    apply(NSWorkspace.screensDidSleepNotification, suspended: true)
+    apply(NSWorkspace.screensDidWakeNotification, suspended: false)
+    print("PASS: screen sleep and session changes only suspend menu motion, including overlapping events")
+}
+
+private func checkMenuReadCoalescing() {
+    let start = Date(timeIntervalSince1970: 1_800_000_000)
+    let stable = CodexAuthRevision(modifiedAt: start, size: 100, fileNumber: 1)
+    let unknown = CodexAuthRevision(modifiedAt: nil, size: nil, fileNumber: nil)
+    func reuse(_ elapsed: Double, result: Double? = 0.2,
+               previous: CodexAuthRevision? = nil, current: CodexAuthRevision? = nil,
+               verified: Bool = true, failed: Bool = false) -> Bool {
+        AppDelegate.canReuseMenuRead(startedAt: start, updatedAt: result.map { start.addingTimeInterval($0) },
+            now: start.addingTimeInterval(elapsed), revision: previous ?? stable, current: current ?? stable,
+            verified: verified, failed: failed)
+    }
+    precondition(reuse(0.3) && !reuse(1) && !reuse(2))
+    precondition(!reuse(0.3, result: nil) && !reuse(0.3, result: -1) && !reuse(0.3, result: 1))
+    precondition(!reuse(0.3, verified: false) && !reuse(0.3, failed: true))
+    precondition(!reuse(0.3, previous: unknown, current: unknown))
+    precondition(!reuse(0.3, current: CodexAuthRevision(modifiedAt: start, size: 100, fileNumber: 2)))
+    print("PASS: only successful, recent, same-login reads can be shared with a menu")
 }
 
 private func checkProviderPanelReuse() {

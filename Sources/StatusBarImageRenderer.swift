@@ -13,7 +13,12 @@ final class StatusBarImageRenderer {
     private var canvas: NSSize?
     private var iconOrigin = NSPoint.zero
     private var titleOrigin = NSPoint.zero
-    private var frames: [Int: NSImage] = [:]
+    // Keep one full-width template. Only the leading icon changes on each tick.
+    private var surface: NSImage?
+    private var planes: [NSBitmapImageRep] = []
+    private var frames: [Int: [NSBitmapImageRep]] = [:]
+    private var displayedFrame: Int?
+    private var iconRedrawRect = NSRect.zero
     private(set) var bitmapBytes = 0
     var cachedFrameCount: Int { frames.count }
 
@@ -31,6 +36,10 @@ final class StatusBarImageRenderer {
 
     func reset() {
         frames.removeAll()
+        surface = nil
+        planes.removeAll()
+        displayedFrame = nil
+        iconRedrawRect = .zero
         canvas = nil
         appearanceKey = nil
         bitmapBytes = 0
@@ -53,19 +62,46 @@ final class StatusBarImageRenderer {
             appearanceKey = key
             scale = currentScale
         }
-        appearance.performAsCurrentDrawingAppearance {
-            guard !preparationUnavailable else { showNative(on: button, frame: frame); return }
-            if canvas == nil { prepareGeometry(on: button) }
-            let index = ((frame % CodexStatusIcon.spinFrameCount) + CodexStatusIcon.spinFrameCount)
-                % CodexStatusIcon.spinFrameCount
-            guard let image = frames[index] ?? makeFrame(index) else {
+        let index = ((frame % CodexStatusIcon.spinFrameCount) + CodexStatusIcon.spinFrameCount)
+            % CodexStatusIcon.spinFrameCount
+        if frames[index] == nil && !preparationUnavailable {
+            appearance.performAsCurrentDrawingAppearance {
+                if canvas == nil { prepareGeometry(on: button) }
+                if !prepareFrame(index) { preparationUnavailable = true }
+            }
+        }
+        guard !preparationUnavailable, let surface, let tiles = frames[index] else {
+            showNative(on: button, frame: frame)
+            return
+        }
+        if displayedFrame == index && button.image === surface { return }
+        for (tile, plane) in zip(tiles, planes) {
+            guard let source = tile.bitmapData, let destination = plane.bitmapData,
+                  tile.pixelsHigh == plane.pixelsHigh, tile.pixelsWide <= plane.pixelsWide,
+                  tile.bitsPerPixel == 32, plane.bitsPerPixel == 32 else {
                 preparationUnavailable = true
                 showNative(on: button, frame: frame)
                 return
             }
-            if button.attributedTitle.length != 0 { button.attributedTitle = NSAttributedString(string: "") }
-            if button.imagePosition != .imageOnly { button.imagePosition = .imageOnly }
-            if button.image !== image { button.image = image }
+            // Bitmap rows may have different trailing padding at 1x and 2x.
+            let width = tile.pixelsWide * 4
+            for row in 0..<tile.pixelsHigh {
+                memcpy(destination + row * plane.bytesPerRow, source + row * tile.bytesPerRow, width)
+            }
+        }
+        displayedFrame = index
+        surface.recache()
+        if button.image !== surface {
+            button.image = surface
+            if let imageBounds = button.cell?.imageRect(forBounds: button.bounds),
+               let tile = tiles.first, imageBounds.size == surface.size {
+                iconRedrawRect = NSRect(origin: imageBounds.origin, size: tile.size)
+                    .insetBy(dx: -1, dy: 0).intersection(button.bounds)
+            }
+        } else if !iconRedrawRect.isEmpty {
+            button.setNeedsDisplay(iconRedrawRect)
+        } else {
+            button.needsDisplay = true
         }
     }
 
@@ -104,36 +140,51 @@ final class StatusBarImageRenderer {
         titleOrigin = NSPoint(x: originalTitle.minX - padding / 2, y: (height - title.size().height) / 2)
     }
 
-    private func makeFrame(_ frame: Int) -> NSImage? {
+    private func prepareFrame(_ frame: Int) -> Bool {
         guard let canvas,
-              let icon = CodexStatusIcon.spinningImage(size: 18, frame: frame, provider: provider) else { return nil }
-        let image = NSImage(size: canvas)
+              let icon = CodexStatusIcon.spinningImage(size: 18, frame: frame, provider: provider) else { return false }
+        let width = min(canvas.width, ceil(iconOrigin.x + 19))
+        guard width > 0 else { return false }
         let monochromeTitle = NSMutableAttributedString(attributedString: title)
         monochromeTitle.addAttribute(.foregroundColor, value: NSColor.black,
                                      range: NSRange(location: 0, length: title.length))
-        var bytes = 0
-        for factor in Set([1, scale]).sorted() {
-            guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil,
-                pixelsWide: Int(canvas.width) * factor, pixelsHigh: Int(canvas.height) * factor,
-                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
-                let context = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
-            rep.size = canvas
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = context
-            let transform = NSAffineTransform()
-            transform.scale(by: CGFloat(factor))
-            transform.concat()
-            icon.draw(in: NSRect(origin: iconOrigin, size: NSSize(width: 18, height: 18)))
-            monochromeTitle.draw(at: titleOrigin)
-            NSGraphicsContext.restoreGraphicsState()
-            bytes += rep.bytesPerRow * rep.pixelsHigh
-            image.addRepresentation(rep)
+        func raster(width: CGFloat, includeIcon: Bool) -> [NSBitmapImageRep]? {
+            var result: [NSBitmapImageRep] = []
+            for factor in Set([1, scale]).sorted() {
+                guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil,
+                    pixelsWide: Int(width) * factor, pixelsHigh: Int(canvas.height) * factor,
+                    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+                    let context = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+                rep.size = NSSize(width: width, height: canvas.height)
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = context
+                let transform = NSAffineTransform()
+                transform.scale(by: CGFloat(factor))
+                transform.concat()
+                if includeIcon {
+                    icon.draw(in: NSRect(origin: iconOrigin, size: NSSize(width: 18, height: 18)))
+                }
+                if titleOrigin.x < width { monochromeTitle.draw(at: titleOrigin) }
+                NSGraphicsContext.restoreGraphicsState()
+                result.append(rep)
+            }
+            return result
         }
-        image.isTemplate = true
-        guard bitmapBytes + bytes <= 8 * 1024 * 1024 else { return nil }
-        frames[frame] = image
+        if surface == nil {
+            guard let pixels = raster(width: canvas.width, includeIcon: false) else { return false }
+            let image = NSImage(size: canvas)
+            image.addRepresentations(pixels)
+            image.isTemplate = true
+            planes = pixels
+            surface = image
+            bitmapBytes = pixels.reduce(0) { $0 + $1.bytesPerRow * $1.pixelsHigh }
+        }
+        guard let tiles = raster(width: width, includeIcon: true), tiles.count == planes.count else { return false }
+        let bytes = tiles.reduce(0) { $0 + $1.bytesPerRow * $1.pixelsHigh }
+        guard bitmapBytes + bytes <= 8 * 1024 * 1024 else { return false }
+        frames[frame] = tiles
         bitmapBytes += bytes
-        return image
+        return true
     }
 }

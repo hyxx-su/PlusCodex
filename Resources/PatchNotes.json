@@ -1,5 +1,29 @@
 [
   {
+    "version": "v1.3.0",
+    "publishedAt": "2027-01-01T00:00:00Z",
+    "url": "https://github.com/hyxx-su/PlusCodex/releases/tag/v1.3.0",
+    "body": "# PlusCodex v1.3.0\n\n- 첫 메뉴 준비 시간이 146ms에서 14ms로 줄었습니다. 설정 창은 처음 열 때 준비합니다.\n- Codex가 첫 작업 상태를 보내지 않았을 때 약 2초 뒤 다시 확인합니다. 이전 작업의 승인 요청 때문에 다음 작업의 완료 알림이 막히던 문제를 수정했습니다.\n- 작업 기록 조회에서 임시 객체 누적을 줄였습니다. 가상 Gemini 대화 300개 처리 시간은 192ms에서 73ms로 줄었습니다.\n- 회전 아이콘은 기존 속도를 유지하며, 작업 목록에서 포인터 아래 한 줄만 강조됩니다.\n\n## English\n\n- The first menu is ready in 14 ms, down from 146 ms in testing. The Settings window loads when first opened.\n- PlusCodex requests a missing Codex task status again after about two seconds. An approval from a previous turn no longer blocks the next turn's completion alert.\n- History checks release temporary objects sooner. Processing 300 simulated Gemini conversations took 73 ms of CPU time, down from 192 ms.\n- The menu bar spinner rotates at the same speed, and hovering highlights one task row at a time.",
+    "summary": {
+      "ko": "• 더 빨라진 메뉴 막대\n• 작업 상태와 알림 복구 개선",
+      "en": "• Faster menu bar startup\n• More reliable tasks and alerts"
+    },
+    "highlights": {
+      "ko": [
+        "첫 메뉴 준비 시간이 146ms에서 14ms로 줄었습니다. 설정 창은 처음 열 때 준비합니다.",
+        "Codex가 첫 작업 상태를 보내지 않았을 때 약 2초 뒤 다시 확인합니다. 이전 작업의 승인 요청 때문에 다음 작업의 완료 알림이 막히던 문제를 수정했습니다.",
+        "작업 기록 조회에서 임시 객체 누적을 줄였습니다. 가상 Gemini 대화 300개 처리 시간은 192ms에서 73ms로 줄었습니다.",
+        "회전 아이콘은 기존 속도를 유지하며, 작업 목록에서 포인터 아래 한 줄만 강조됩니다."
+      ],
+      "en": [
+        "The first menu is ready in 14 ms, down from 146 ms in testing. The Settings window loads when first opened.",
+        "PlusCodex requests a missing Codex task status again after about two seconds. An approval from a previous turn no longer blocks the next turn's completion alert.",
+        "History checks release temporary objects sooner. Processing 300 simulated Gemini conversations took 73 ms of CPU time, down from 192 ms.",
+        "The menu bar spinner rotates at the same speed, and hovering highlights one task row at a time."
+      ]
+    }
+  },
+  {
     "version": "v1.2.9",
     "publishedAt": "2026-12-27T00:00:00Z",
     "url": "https://github.com/hyxx-su/PlusCodex/releases/tag/v1.2.9",

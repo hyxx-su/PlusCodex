@@ -105,7 +105,6 @@ final class ThreadActivityButton: NSButton {
     private var activity: ThreadActivity
     private let shimmerOverlay = ThreadShimmerOverlay(frame: .zero)
     private let notificationButton: ThreadNotificationButton
-    private var hoverTrackingArea: NSTrackingArea?
     private var isHovered = false
     private let onOpened: (ThreadActivity) -> Void
 
@@ -129,6 +128,8 @@ final class ThreadActivityButton: NSButton {
         notificationButton.action = #selector(toggleNotifications)
         addSubview(notificationButton)
         addSubview(shimmerOverlay)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved,
+            .activeAlways, .inVisibleRect, .enabledDuringMouseDrag], owner: self))
     }
 
     required init?(coder: NSCoder) { nil }
@@ -136,35 +137,30 @@ final class ThreadActivityButton: NSButton {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let hoverTrackingArea { removeTrackingArea(hoverTrackingArea) }
-        let area = NSTrackingArea(rect: .zero,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
-        addTrackingArea(area)
-        hoverTrackingArea = area
-        // A menu can reposition/recreate its tracking area without sending mouseExited.
         refreshHover()
     }
 
     func refreshHover() {
-        let hovered = pointerIsInside()
+        if let document = superview as? ActivityDocumentView {
+            document.refreshHover()
+        } else {
+            setHovered(pointerIsInside())
+        }
+    }
+
+    fileprivate func setHovered(_ hovered: Bool) {
         if isHovered != hovered { isHovered = hovered; needsDisplay = true }
     }
 
     private func pointerIsInside() -> Bool {
         guard let window else { return false }
-        let point = convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
+        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
         return bounds.contains(point) && visibleRect.contains(point)
     }
 
-    override func mouseEntered(with event: NSEvent) {
-        isHovered = true
-        needsDisplay = true
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        isHovered = false
-        needsDisplay = true
-    }
+    override func mouseEntered(with event: NSEvent) { refreshHover() }
+    override func mouseMoved(with event: NSEvent) { refreshHover() }
+    override func mouseExited(with event: NSEvent) { refreshHover() }
 
     override func resetCursorRects() {
         addCursorRect(bounds, cursor: .pointingHand)
@@ -317,6 +313,9 @@ final class ThreadActivityView: NSView {
         // Keep wheel and trackpad scrolling without an indicator covering row controls.
         scroll.hasVerticalScroller = false
         scroll.documentView = document
+        scroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(document, selector: #selector(ActivityDocumentView.clipBoundsChanged),
+            name: NSView.boundsDidChangeNotification, object: scroll.contentView)
         addSubview(scroll)
         connectionLabel.font = .systemFont(ofSize: 11)
         connectionLabel.textColor = .secondaryLabelColor
@@ -344,6 +343,7 @@ final class ThreadActivityView: NSView {
         let animate = window != nil && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         for id in Array(buttons.keys) where !incoming.contains(id) {
             guard let button = buttons.removeValue(forKey: id) else { continue }
+            button.setHovered(false)
             button.isEnabled = false
             if animate {
                 NSAnimationContext.runAnimationGroup { context in
@@ -409,15 +409,41 @@ final class ThreadActivityView: NSView {
         refreshHover()
     }
 
-    func refreshHover() {
-        for case let scroll as NSScrollView in subviews {
-            for case let button as ThreadActivityButton in scroll.documentView?.subviews ?? [] {
-                button.refreshHover()
-            }
-        }
-    }
+    func refreshHover() { document.refreshHover() }
 }
 
 private final class ActivityDocumentView: NSView {
     override var isFlipped: Bool { true }
+    private weak var hoveredRow: ThreadActivityButton?
+
+    @objc func clipBoundsChanged(_ notification: Notification) { refreshHover() }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        refreshHover()
+    }
+
+    // Menu tracking and scrolling can skip exits or deliver them out of order.
+    // Reconcile one owner with the current pointer, including the bell subview.
+    func refreshHover() {
+        var next: ThreadActivityButton?
+        if let window, let clip = superview, !isHiddenOrHasHiddenAncestor {
+            let point = clip.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            if clip.visibleRect.contains(point) {
+                var target = hitTest(point)
+                while let view = target, view !== self {
+                    if let button = view as? ThreadActivityButton {
+                        if button.isEnabled { next = button }
+                        break
+                    }
+                    target = view.superview
+                }
+            }
+        }
+        if next !== hoveredRow {
+            hoveredRow?.setHovered(false)
+            hoveredRow = next
+        }
+        next?.setHovered(true)
+    }
 }

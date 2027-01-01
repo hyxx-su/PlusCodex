@@ -7,6 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var timer: Timer?
     private var fetching = false
     private var refreshPending = false
+    private var menuWaitingForRefresh = false
     private var completionRefreshTimer: Timer?
     private var lastRefreshStartedAt = Date.distantPast
     private var codexAuthRevision = CodexAuthRevision.current()
@@ -22,6 +23,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var activityConnected = false
     private var activityCompatibilityIssue = false
     private var spinTimer: Timer?
+    private var screensAsleep = false
+    private var sessionInactive = false
+    var statusMotionSuspended: Bool { screensAsleep || sessionInactive }
     private let statusImageRenderer = StatusBarImageRenderer(provider: .codex)
     private var spinFrame = 0
     private var iconUnavailable = false
@@ -113,6 +117,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let providerSettings = ProviderSettings()
     private let wakeSettings = CodexWakeSettings()
     private lazy var wakeScheduler = CodexWakeScheduler(settings: wakeSettings)
+    // Status refreshes must not build a 680 × 600 settings window on launch.
+    // Hold at most one summary per provider until the first presentation.
+    private weak var loadedSettingsWindow: AISettingsWindow?
+    private var initialStatuses: [AIProvider: String] = [:]
+    private var initialQuotas: [AIProvider: Quota] = [:]
     private lazy var settingsWindow: AISettingsWindow = {
         let controller = AISettingsWindow(settings: providerSettings,
                                           notificationSettings: notificationSettings,
@@ -134,15 +143,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 NSApp.setActivationPolicy(.accessory)
             }
         }
+        loadedSettingsWindow = controller
+        controller.setCodexAPIKeyMode(account?.isAPIKey == true)
+        for (provider, status) in initialStatuses { controller.update(provider, status: status) }
+        for (provider, limits) in initialQuotas where providerSettings.enabled(provider) {
+            controller.updateMenuBarQuota(provider, quota: limits)
+        }
+        controller.updateMenuBarQuota(.codex, quota: quota?.effectiveQuota(account: account))
+        initialStatuses.removeAll()
+        initialQuotas.removeAll()
         return controller
     }()
     private var extraProviders: [ProviderStatusController] = []
     private var settingsItem: NSMenuItem?
-    private lazy var statusWindow: StatusWindow = {
-        let controller = StatusWindow()
-        controller.onRefresh = { [weak self] in self?.refresh() }
-        return controller
-    }()
+
+    private func updateSettingsStatus(_ provider: AIProvider, status: String) {
+        if let loadedSettingsWindow {
+            loadedSettingsWindow.update(provider, status: status)
+        } else {
+            initialStatuses[provider] = status
+            if !providerSettings.enabled(provider) { initialQuotas[provider] = nil }
+        }
+    }
+
+    private func synchronizeExtraProviders() {
+        let background = loadedSettingsWindow?.window?.isVisible != true
+        extraProviders.forEach { $0.synchronize(background: background) }
+    }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // A session can already be inactive when the login item starts.
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification,
+                     NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            center.addObserver(self, selector: #selector(statusDisplayChanged(_:)), name: name, object: nil)
+        }
+    }
+
+    @objc func statusDisplayChanged(_ notification: Notification) {
+        let previous = statusMotionSuspended
+        switch notification.name {
+        case NSWorkspace.screensDidSleepNotification: screensAsleep = true
+        case NSWorkspace.screensDidWakeNotification: screensAsleep = false
+        case NSWorkspace.sessionDidResignActiveNotification: sessionInactive = true
+        case NSWorkspace.sessionDidBecomeActiveNotification: sessionInactive = false
+        default: return
+        }
+        guard previous != statusMotionSuspended else { return }
+        // Pause presentation only. Subscriptions and notification timing must
+        // remain independent of whether anyone can see the menu bar.
+        updateStatusSpinner()
+        for controller in extraProviders { controller.statusMotionSuspended = statusMotionSuspended }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NotificationCenter.default.addObserver(self, selector: #selector(threadNotificationChanged),
@@ -156,13 +208,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         extraProviders = [AIProvider.claude, .grok, .gemini].map { provider in
             let controller = ProviderStatusController(provider: provider, settings: providerSettings)
+            controller.statusMotionSuspended = statusMotionSuspended
             controller.onOpen = { [weak self] in self?.prepareMenuOpenUpdateCheck() }
             controller.onSettings = { [weak self] in self?.openSettings() }
             if AppUpdater.supportsUpdates {
                 controller.onCheckForUpdates = { [weak self] in self?.checkForUpdates() }
             }
-            controller.onState = { [weak self] in self?.settingsWindow.update(provider, status: $0) }
-            controller.onQuota = { [weak self] in self?.settingsWindow.updateMenuBarQuota(provider, quota: $0) }
+            controller.onState = { [weak self] in self?.updateSettingsStatus(provider, status: $0) }
+            controller.onQuota = { [weak self] quota in
+                guard let self else { return }
+                if let controller = self.loadedSettingsWindow {
+                    controller.updateMenuBarQuota(provider, quota: quota)
+                } else {
+                    self.initialQuotas[provider] = quota
+                }
+            }
             controller.onVisibilityChange = { [weak self] in
                 DispatchQueue.main.async { self?.updateFallbackItem() }
             }
@@ -180,7 +240,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.synchronizeProviders()
         }
         synchronizeProviders()
-        render()
         networkMonitor.pathUpdateHandler = { [weak self] path in
             let disconnected = path.status != .satisfied
             RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) {
@@ -265,11 +324,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         notifications.isAttentionRequestCurrent = { [weak self] in self?.isAttentionRequestCurrent($0) == true }
         activityMonitor?.start()
-        timer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
+        timer = Timer(fire: Date().addingTimeInterval(60), interval: 60, repeats: true) { [weak self] _ in
             self?.render()
             self?.checkCodexLoginChange()
             self?.requestRefresh(retryWhenBusy: false)
-            self?.extraProviders.forEach { $0.synchronize() }
+            self?.synchronizeExtraProviders()
         }
         if let timer { RunLoop.main.add(timer, forMode: .common) }
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(wokeFromSleep),
@@ -307,7 +366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         } else if ["com.anthropic.claudefordesktop", "com.google.antigravity"].contains(bundleID) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-                self?.extraProviders.forEach { $0.synchronize() }
+                self?.synchronizeExtraProviders()
             }
         }
     }
@@ -343,13 +402,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         account = nil
         updatedAt = nil
         failure = nil
-        if providerSettings.enabled(.codex) { settingsWindow.update(.codex, status: L10n.text("연결 확인 중")) }
+        if providerSettings.enabled(.codex) { updateSettingsStatus(.codex, status: L10n.text("연결 확인 중")) }
         render()
     }
 
     @objc private func wokeFromSleep() {
         refresh()
-        extraProviders.forEach { $0.synchronize() }
+        synchronizeExtraProviders()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        // Once constructed, AISettingsWindow handles these activation callbacks.
+        guard loadedSettingsWindow == nil else { return }
+        if providerSettings.enabled(.gemini), !AntigravityConversationReader.hasPermission {
+            providerSettings.setEnabled(false, for: .gemini)
+        }
+        permissionOnboarding.refreshAuthorization()
     }
 
     @objc private func refresh() { requestRefresh(retryWhenBusy: true) }
@@ -367,18 +435,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         RunLoop.main.add(timer, forMode: .eventTracking)
     }
 
-    private func requestRefresh(retryWhenBusy: Bool) {
+    // An open menu may share a very recent verified result. This never counts
+    // as a new quota sample for notifications, resets or automatic wake-up.
+    static func canReuseMenuRead(startedAt: Date, updatedAt: Date?, now: Date,
+                                 revision: CodexAuthRevision, current: CodexAuthRevision,
+                                 verified: Bool, failed: Bool) -> Bool {
+        guard verified, !failed, revision == current, current.fileSignature != nil,
+              let updatedAt, updatedAt >= startedAt, updatedAt <= now else { return false }
+        return now.timeIntervalSince(startedAt) < 1
+    }
+
+    private func requestRefresh(retryWhenBusy: Bool, forMenu: Bool = false) {
         guard providerSettings.enabled(.codex), !offline else { return }
         if fetching {
-            if retryWhenBusy { refreshPending = true }
+            if forMenu { menuWaitingForRefresh = true }
+            else if retryWhenBusy { refreshPending = true }
             return
         }
         let requestRevision = CodexAuthRevision.current()
         let requestStartedAt = Date()
+        if forMenu, Self.canReuseMenuRead(startedAt: lastRefreshStartedAt, updatedAt: updatedAt,
+            now: requestStartedAt, revision: codexAuthRevision, current: requestRevision,
+            verified: !recordSuspended && recordAccount != nil, failed: failure != nil) { return }
+        refreshPending = false
+        menuWaitingForRefresh = false
         lastRefreshStartedAt = requestStartedAt
         if requestRevision != codexAuthRevision { invalidateCodexRevision(requestRevision) }
         fetching = true
-        statusWindow.update(quota: quota, fetching: true, failure: nil, apiKey: account?.isAPIKey == true)
         DispatchQueue.global(qos: .utility).async {
             // Quota and identity resolve together. Never show the new usage
             // under the previous account while the main run loop is tracking.
@@ -396,8 +479,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.applyCodexRefresh(result, signedOut: signedOut, requestStartedAt: requestStartedAt)
                 }
                 self.render()
-                if self.refreshPending && self.providerSettings.enabled(.codex) && !self.offline {
-                    self.refreshPending = false
+                // One joined menu read is enough on success. A failed or
+                // unverified in-flight read still earns one retry. Login changes
+                // and completion refreshes always keep their own follow-up.
+                if self.refreshPending || (self.menuWaitingForRefresh &&
+                    (snapshot == nil || self.failure != nil || self.recordSuspended)) {
                     self.requestRefresh(retryWhenBusy: false)
                 }
             }
@@ -423,7 +509,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             codexExecutableMissing = false
             let message = L10n.text("조회 실패 — Codex의 로그인 상태를 확인하세요.")
             failure = message
-            settingsWindow.update(.codex, status: message)
+            updateSettingsStatus(.codex, status: message)
             return
         }
         switch result {
@@ -446,7 +532,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 let session = ThreadRecordScope.apiKeySession(codexAuthRevision, fallback: apiKeySession)
                 selectRecordAccount(session, principal: .apiKey)
-                settingsWindow.update(.codex, status: L10n.text("API 키"))
+                updateSettingsStatus(.codex, status: L10n.text("API 키"))
                 return
             }
             guard let identity = snapshot.accountIdentity else {
@@ -455,10 +541,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 selectRecordAccount(recordAccount)
                 notifications.invalidateResetAccount()
                 resetSchedule.invalidateAccount()
-                settingsWindow.update(.codex, status: L10n.text("연결됨 · 사용량 조회 완료"))
+                updateSettingsStatus(.codex, status: L10n.text("연결됨 · 사용량 조회 완료"))
                 return
             }
-            settingsWindow.update(.codex, status: snapshot.account?.email ?? identity)
+            updateSettingsStatus(.codex, status: snapshot.account?.email ?? identity)
             selectRecordAccount(identity, principal: snapshot.activityPrincipal)
             guard recordScope == nil || !recordSuspended,
                   ThreadRecordScope.confirmQuotaIdentity(identity, workspace: recordScope) else {
@@ -482,8 +568,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let previousWakeAccount = wakeSettings.accountIdentity
             wakeSettings.selectAccount(identity, workspace: recordScope, period: period,
                                        windowAvailable: period.window(in: wakeQuota) != nil)
-            if previousWakeAccount != wakeSettings.accountIdentity, settingsWindow.window?.isVisible == true {
-                settingsWindow.synchronizeCodexControls()
+            if previousWakeAccount != wakeSettings.accountIdentity, loadedSettingsWindow?.window?.isVisible == true {
+                loadedSettingsWindow?.synchronizeCodexControls()
             }
             wakeScheduler.apiKeyMode = false
             wakeScheduler.tick(quota: wakeQuota, offline: offline, quotaFetchedAt: requestStartedAt, now: refreshedAt)
@@ -494,7 +580,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 selectRecordAccount(recordAccount)
                 failure = nil
                 codexExecutableMissing = false
-                settingsWindow.update(.codex, status: L10n.text("API 키"))
+                updateSettingsStatus(.codex, status: L10n.text("API 키"))
                 return
             }
             if case .timedOut = error as? QuotaError {
@@ -504,7 +590,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             failure = error.localizedDescription
             codexExecutableMissing = (error as? QuotaError)?.isMissingExecutable == true
-            settingsWindow.update(.codex, status: error.localizedDescription)
+            updateSettingsStatus(.codex, status: error.localizedDescription)
         }
     }
 
@@ -517,9 +603,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func render(allowingTrackedUpdateTransition: Bool = false) {
         let apiKey = account?.isAPIKey == true
         let effectiveQuota = quota?.effectiveQuota(account: account)
-        settingsWindow.setCodexAPIKeyMode(apiKey)
-        settingsWindow.updateMenuBarQuota(.codex, quota: effectiveQuota)
-        statusWindow.update(quota: quota, fetching: fetching, failure: failure, apiKey: apiKey)
+        loadedSettingsWindow?.setCodexAPIKeyMode(apiKey)
+        loadedSettingsWindow?.updateMenuBarQuota(.codex, quota: effectiveQuota)
         let showingPreviousUsage = failure != nil
             && QuotaMenuView.canShowPreviousUsage(quota, updatedAt: updatedAt)
         let failureScreen = failure != nil && !showingPreviousUsage
@@ -633,8 +718,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsItem?.title = L10n.text("설정")
         extraProviders.forEach { $0.reloadLocalization() }
         updateFallbackItem()
-        settingsWindow.reloadLocalization()
-        statusWindow.reloadLocalization()
+        loadedSettingsWindow?.reloadLocalization()
         updateActivityView()
         render()
     }
@@ -645,7 +729,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
                 item?.autosaveName = "CodexQuota"
                 item?.button?.configureMenuTracking(target: self, action: #selector(statusClicked))
-                settingsWindow.update(.codex, status: account?.isAPIKey == true
+                updateSettingsStatus(.codex, status: account?.isAPIKey == true
                     ? L10n.text("API 키") : account?.email ?? L10n.text("사용량 확인 중"))
                 refresh()
             }
@@ -656,11 +740,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 StatusMenuPresentation.unregister(item)
                 NSStatusBar.system.removeStatusItem(item)
                 self.item = nil
-                settingsWindow.update(.codex, status: L10n.text("메뉴바에서 꺼짐"))
+                updateSettingsStatus(.codex, status: L10n.text("메뉴바에서 꺼짐"))
             }
         }
-        extraProviders.forEach { $0.synchronize() }
-        settingsWindow.synchronize()
+        synchronizeExtraProviders()
+        loadedSettingsWindow?.synchronize()
         updateFallbackItem()
         updateStatusSpinner()
     }
@@ -742,7 +826,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         checkingForUpdates = updater.isChecking
         render()
         menuTracking = true
-        refresh()
+        requestRefresh(retryWhenBusy: false, forMenu: true)
     }
 
     func menuDidClose(_ menu: NSMenu) {
@@ -760,7 +844,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Notification clicks also reopen the app. Settings must only open from the menu,
         // otherwise they steal focus before the notification delegate opens the Codex thread.
         refresh()
-        extraProviders.forEach { $0.synchronize() }
+        synchronizeExtraProviders()
         return false
     }
 
@@ -774,6 +858,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func testHookRenderForMenu() { render() }
     var testHookDashboardView: NSView? { dashboardItem?.view }
     var testHookSettingsWindow: AISettingsWindow { settingsWindow }
+    var testHookSettingsLoaded: Bool { loadedSettingsWindow != nil }
     var testHookContextMenu: NSMenu { contextMenu() }
     var testHookFallbackContextMenu: NSMenu { fallbackContextMenu() }
     func testHookUpdateFallbackItem() { updateFallbackItem() }
@@ -848,7 +933,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func updateStatusSpinner() {
-        let spinning = item != nil && statusIconSpinning
+        let spinning = !statusMotionSuspended && item != nil && statusIconSpinning
         if spinning, spinTimer == nil {
             let timer = Timer(timeInterval: 1.0 / 16, repeats: true) { [weak self] _ in
                 guard let self else { return }
@@ -866,7 +951,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func applicationWillTerminate(_ notification: Notification) { networkMonitor.cancel() }
+    func applicationWillTerminate(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        networkMonitor.cancel()
+    }
     @objc private func threadNotificationChanged(_ notification: Notification) {
         updateActivityView()
         guard let scope = notification.userInfo?["enabledScope"] as? String else { return }

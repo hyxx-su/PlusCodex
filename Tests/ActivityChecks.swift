@@ -1,6 +1,11 @@
 import AppKit
 import SQLite3
 
+private final class ActivityPointerWindow: NSWindow {
+    var pointer = NSPoint(x: -20, y: -20)
+    override var mouseLocationOutsideOfEventStream: NSPoint { pointer }
+}
+
 @main
 struct ActivityChecks {
     static func main() throws {
@@ -184,6 +189,7 @@ struct ActivityChecks {
                            unread: false, updatedAt: Double(index))
         }
         populated.update(activities: overflowActivities)
+        checkSingleHover(overflowActivities)
         precondition(!scroll.hasVerticalScroller && !scroll.hasHorizontalScroller,
                      "Overflow must not reveal an indicator over the notification controls")
         let lastRow = scroll.documentView!.subviews.compactMap { $0 as? ThreadActivityButton }
@@ -463,6 +469,45 @@ struct ActivityChecks {
         print("PASS: workspace persistence across relaunch, opaque ID case, isolated legacy email records")
     }
 
+    private static func checkSingleHover(_ tasks: [ThreadActivity]) {
+        let view = ThreadActivityView(activities: tasks)
+        let window = ActivityPointerWindow(contentRect: view.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        view.layoutSubtreeIfNeeded()
+        let scroll = view.subviews.first as! NSScrollView
+        let rows = scroll.documentView!.subviews.compactMap { $0 as? ThreadActivityButton }
+            .sorted { $0.frame.minY < $1.frame.minY }
+        func hovered() -> [Int] { rows.indices.filter { rows[$0].testHookHovered } }
+        func event(_ type: NSEvent.EventType) -> NSEvent {
+            NSEvent.enterExitEvent(with: type, location: window.pointer, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, trackingNumber: 1, userData: nil)!
+        }
+        for index in 0..<4 {
+            window.pointer = rows[index].convert(NSPoint(x: 40, y: 16), to: nil)
+            rows[index].mouseEntered(with: event(.mouseEntered))
+            precondition(hovered() == [index], "Crossing rows without an exit cannot leave a hover trail")
+        }
+        rows[0].mouseExited(with: event(.mouseExited))
+        precondition(hovered() == [3], "A delayed exit must not remove a newer highlight")
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 34))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        precondition(hovered() == [4], "Scrolling under a stationary pointer must move the hover")
+        let bell = rows[2].subviews.compactMap { $0 as? NSButton }.first!
+        window.pointer = bell.convert(NSPoint(x: 11, y: 11), to: nil)
+        view.refreshHover()
+        precondition(hovered() == [2])
+        let animated = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        precondition(rows.allSatisfy { $0.testHookShimmerAnimating == animated })
+        window.contentView = nil
+        precondition(hovered().isEmpty)
+        window.pointer = NSPoint(x: -20, y: -20)
+        window.contentView = view
+        view.refreshHover()
+        precondition(hovered().isEmpty)
+        print("PASS: one activity hover across missed exits, scrolling, bell, detachment and reopening")
+    }
+
     private static func checkAccountDelivery() {
         let first = CodexActivityPrincipal(userID: "user", accountID: "workspace-A")
         let other = CodexActivityPrincipal(userID: "user", accountID: "workspace-B")
@@ -653,6 +698,27 @@ struct ActivityChecks {
             "turnHistory": ["history": ["entitiesByKey": ["key": [
                 "turnId": "seen", "status": "inProgress", "turnStartedAtMs": 1000] as [String: Any]]]]]
         let snapshot: [String: Any] = ["type": "snapshot", "revision": 1, "conversationState": state]
+        // A first probe before the ordinary ten-second deadline must not
+        // delay recovery if the task finishes between those two checks.
+        let suite = "PlusCodex.earlyProbe." + UUID().uuidString
+        let isolated = UserDefaults(suiteName: suite)!
+        defer { isolated.removePersistentDomain(forName: suite) }
+        var recovered = [String]()
+        let early = ThreadActivityMonitor(defaults: isolated) { _, _ in }
+        early.onCompletion = { recovered.append($0.id) }
+        early.selectAccount(account, principal: principal)
+        early.testHookDisconnected()
+        _ = try early.testHookReceive(["type": "broadcast", "method": "thread-stream-state-changed",
+            "version": 13, "sourceClientId": "fixture", "params": [
+                "hostId": "local", "conversationId": id, "change": snapshot] as [String: Any]], following: id)
+        let firstProbe = ProcessInfo.processInfo.systemUptime
+        early.refreshConnectedTurns(home: home.appendingPathComponent("unavailable"), now: firstProbe + 6)
+        early.refreshConnectedTurns(home: home, now: firstProbe + 7)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        precondition(recovered.isEmpty, "A failed early read is not evidence of completion")
+        early.refreshConnectedTurns(home: home, now: firstProbe + 11)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        precondition(recovered == [id], "The original recovery deadline must survive an early probe")
         for thread in [id, foreign, other] { try receive(thread, change: snapshot) }
         let now = ProcessInfo.processInfo.systemUptime
         func drain() { RunLoop.main.run(until: Date().addingTimeInterval(0.03)) }

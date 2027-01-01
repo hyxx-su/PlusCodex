@@ -6,6 +6,7 @@ import Foundation
 final class CodexHistoryChangeWatcher {
     private static let invalidated = UInt32(NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE)
     static let coalescingInterval: TimeInterval = 0.25
+    private var lastChangeWake = -TimeInterval.infinity
 
     private let descriptor: Int32
     private let paths: [String]
@@ -55,10 +56,14 @@ final class CodexHistoryChangeWatcher {
             return false
         }
         guard count > 0 else { return false }
-        // SQLite may write several pages before committing. Collapse the burst
-        // into one read and bound reads to at most four per second.
-        Thread.sleep(forTimeInterval: min(Self.coalescingInterval, max(0, deadline - ProcessInfo.processInfo.systemUptime)))
+        // A single write after a quiet period should not wait a full polling
+        // interval. Still let SQLite finish its burst and rate-limit busy logs.
+        let now = ProcessInfo.processInfo.systemUptime
+        let wake = max(now + 0.025, lastChangeWake + Self.coalescingInterval)
+        let delay = min(wake, deadline) - now
+        if delay > 0 { Thread.sleep(forTimeInterval: delay) }
         _ = receive(upTo: 0)
+        lastChangeWake = ProcessInfo.processInfo.systemUptime
         return true
     }
 

@@ -61,8 +61,11 @@ def exercise(client):
             params = frame["params"]
             assert params["conversationId"] == THREAD and params["hostId"] == "local", "Unexpected subscription"
             assert params["following"] is following
-            print(f"follow={following} after {time.monotonic() - started:.2f}s", flush=True)
-            client.settimeout(38)
+            elapsed = time.monotonic() - started
+            print(f"follow={following} after {elapsed:.2f}s", flush=True)
+            if phase == "resubscribe":
+                assert 1.9 <= elapsed < 10, "A lost first response needs one bounded early retry"
+            client.settimeout(10)
 
         thread = {"hostId": "local", "conversationId": THREAD}
         started_ms = int(time.time() * 1000)

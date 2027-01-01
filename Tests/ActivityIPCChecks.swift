@@ -96,6 +96,8 @@ struct ActivityIPCChecks {
         let parsed = try ActivityIPCDecoder.decode(JSONSerialization.data(withJSONObject: original))
         try checkMonitorVersions(original)
         try checkTurnTransitions()
+        checkRequestTurnScope()
+        checkSameSecondReadOrder()
         try checkAPIKeySession()
         checkHistoryTurnBatch()
         let params = parsed["params"] as! [String: Any]
@@ -315,9 +317,74 @@ struct ActivityIPCChecks {
         ], owner: "next-owner")!
         precondition(turnOnly.latestTurn?.id == "D" && turnOnly.pendingRequests.first?.identity == nextID)
         precondition(requests == [firstID, nextID], "Moving the turn alone must not reannounce an old request slot")
+        let terminal = try patch(4, [
+            ["op": "replace", "path": ["threadRuntimeStatus", "type"], "value": "idle"],
+            ["op": "replace", "path": ["turnHistory", "history", "entitiesByKey", "k", "status"], "value": "completed"],
+            ["op": "replace", "path": ["hasUnreadTurn"], "value": true]
+        ], owner: "next-owner")!
+        precondition(!terminal.isRunning && !terminal.isWaitingForApproval && completions == ["A", "D"],
+                     "An untouched request from C cannot suppress completion of D")
+        _ = try patch(5, [["op": "remove", "path": ["requests", 0] as [Any]]], owner: "next-owner")
+        precondition(completions == ["A", "D"] && requests == [firstID, nextID])
         try snapshot(1, "B", "active", "inProgress", unread: false, requests: [approval], owner: "reconnected")
         precondition(requests == [firstID, nextID], "Replaying a previously notified turn must remain silent")
         print("PASS: split turn/read frames, menu and notification receipts, per-turn request IDs and reconnect dedupe")
+    }
+
+    private static func checkRequestTurnScope() {
+        for kind in [ThreadAttentionKind.approval, .appApproval, .mcp, .answer] {
+            for owner: String? in ["prior", "current", nil] {
+                let request = PendingThreadRequest(identity: "rpc", kind: kind, turnID: owner)
+                var task = ThreadActivity(id: "chat", title: "Test", runtime: "active", pendingRequests: [request],
+                    latestTurn: ThreadTurnState(key: "t", id: "current", status: "inProgress"), unread: false, updatedAt: 1)
+                var tracker = CompletionTracker()
+                precondition(tracker.update([task], connected: true).isEmpty)
+                task.runtime = "idle"
+                task.latestTurn?.status = "completed"
+                task.unread = true
+                let pending = owner != "prior"
+                precondition(task.isRunning == pending && task.isWaitingForApproval == (kind.isApproval && pending))
+                precondition(tracker.update([task], connected: true).count == (pending ? 0 : 1))
+                task.pendingRequests.removeAll()
+                precondition(tracker.update([task], connected: true).count == (pending ? 1 : 0))
+                precondition(tracker.update([task], connected: true).isEmpty)
+            }
+        }
+    }
+
+    private static func checkSameSecondReadOrder() {
+        func task(_ turn: String, _ status: String) -> ThreadActivity {
+            ThreadActivity(id: "chat", title: "Test", runtime: status == "inProgress" ? "active" : "idle",
+                latestTurn: ThreadTurnState(key: turn, id: turn, status: status, startedAtMs: 1000),
+                unread: status == "completed", updatedAt: 1)
+        }
+        let first = task("A", "completed"), next = task("B", "interrupted")
+        var receipts = ThreadActivityReadReceipts()
+        receipts.markCompleted(first)
+        receipts.acknowledgeExternally(next)
+        precondition(receipts.visibleRows([]).count == 1, "Equal timestamps alone cannot prove read order")
+        for delayed in [false, true] {
+            var tracked = ThreadActivityReadReceipts()
+            let monitor = ThreadActivityMonitor { _, _ in }
+            var completions = [String](), reads = [String]()
+            monitor.onCompletion = { completions.append($0.latestTurn!.id); tracked.markCompleted($0) }
+            monitor.onRead = { reads.append($0.latestTurn!.id); tracked.acknowledgeExternally($0) }
+            monitor.testHookHistorySnapshot(.init(activities: [task("A", "inProgress")], readIDs: [], archivedIDs: []))
+            let batch = CodexHistoryActivity.Snapshot(activities: [next], readIDs: delayed ? [] : ["chat"],
+                                                     archivedIDs: [], previousTurns: [first])
+            monitor.testHookHistorySnapshot(batch)
+            if delayed {
+                monitor.testHookHistorySnapshot(.init(activities: [next], readIDs: [], archivedIDs: []))
+                RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+                precondition(reads.isEmpty && tracked.visibleRows([]).count == 1)
+            }
+            let read = CodexHistoryActivity.Snapshot(activities: [next], readIDs: ["chat"], archivedIDs: [])
+            monitor.testHookHistorySnapshot(read)
+            monitor.testHookHistorySnapshot(read)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+            precondition(completions == ["A"] && reads == ["B"] && tracked.visibleRows([]).isEmpty,
+                         "An ordered read after an interrupted turn retires the earlier pinned completion exactly once")
+        }
     }
 
     private static func checkAPIKeySession() throws {
